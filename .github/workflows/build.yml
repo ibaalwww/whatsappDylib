@@ -1,10 +1,8 @@
 name: Build BackgroundProcessMix Dylib
 
 on:
-  workflow_dispatch:
   push:
-    paths:
-      - 'BackgroundProcessMix.m'
+  workflow_dispatch:
 
 jobs:
   build:
