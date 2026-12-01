@@ -1,4 +1,4 @@
-name: Build iOS Dylibs
+name: Build iOS Dylibs (Ubuntu)
 
 on:
   push:
@@ -10,34 +10,42 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Compile Dylibs (arm64)
+      - name: Install Clang, LLD & iOS SDK
         run: |
-          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          sudo apt-get update
+          sudo apt-get install -y clang lld git
+          git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
+
+      - name: Cross-Compile Dylibs (arm64)
+        run: |
+          SDK_PATH=$(ls -d /tmp/sdks/iPhoneOS*.sdk | tail -n 1)
+          echo "Using SDK: $SDK_PATH"
 
           # 1. Compile backgroundprocessibaalFix.dylib (Keep-Alive Ultra-Hemat + Fix Audio/VoIP)
-          clang -arch arm64 -isysroot "$SDK_PATH" -miphoneos-version-min=14.0 \
+          clang -target arm64-apple-ios14.0 \
+            -isysroot "$SDK_PATH" \
+            -fuse-ld=lld \
             -dynamiclib -fobjc-arc \
             -framework UIKit -framework AVFoundation \
-            -install_name @executable_path/Frameworks/backgroundprocessibaalFix.dylib \
+            -Wl,-install_name,@executable_path/Frameworks/backgroundprocessibaalFix.dylib \
             BackgroundProcessMix.m -o backgroundprocessibaalFix.dylib
 
           # 2. Compile FastAnim.dylib (Universal Fast Animation)
-          clang -arch arm64 -isysroot "$SDK_PATH" -miphoneos-version-min=14.0 \
+          clang -target arm64-apple-ios14.0 \
+            -isysroot "$SDK_PATH" \
+            -fuse-ld=lld \
             -dynamiclib -fobjc-arc \
             -framework UIKit -framework QuartzCore \
-            -install_name @executable_path/Frameworks/FastAnim.dylib \
+            -Wl,-install_name,@executable_path/Frameworks/FastAnim.dylib \
             FastAnim.m -o FastAnim.dylib
 
-          # Hapus signature bawaan compiler agar tidak konflik saat signing di ESign
-          codesign --remove-signature backgroundprocessibaalFix.dylib || true
-          codesign --remove-signature FastAnim.dylib || true
-
+          file *.dylib
           ls -lh *.dylib
 
       - name: Upload Build Artifacts
