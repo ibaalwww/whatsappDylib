@@ -6,8 +6,7 @@ static BOOL (*orig_setCategory_error)(id, SEL, AVAudioSessionCategory, NSError *
 static BOOL (*orig_setCategory_options_error)(id, SEL, AVAudioSessionCategory, AVAudioSessionCategoryOptions, NSError **);
 static BOOL (*orig_setCategory_mode_options_error)(id, SEL, AVAudioSessionCategory, AVAudioSessionMode, AVAudioSessionCategoryOptions, NSError **);
 
-// Pengecualian untuk panggilan VoIP (PlayAndRecord) agar mikrofon & speaker tidak terganggu,
-// sementara kategori Playback dipaksa MixWithOthers dan bebas DuckOthers.
+// 1. Pengecualian untuk panggilan VoIP (PlayAndRecord) & pencegahan pause/ducking musik
 static AVAudioSessionCategoryOptions sanitizeOptions(AVAudioSessionCategory category, AVAudioSessionCategoryOptions options) {
     if ([category isEqualToString:AVAudioSessionCategoryPlayAndRecord]) {
         return options;
@@ -30,8 +29,9 @@ static BOOL hook_setCategory_mode_options_error(id self, SEL _cmd, AVAudioSessio
     return orig_setCategory_mode_options_error(self, _cmd, category, mode, sanitizeOptions(category, options), outError);
 }
 
+// 2. Keep-Alive Hemat Baterai menggunakan AVAudioPlayer 8 kHz Mono
 @interface CustomBackgroundManager : NSObject
-@property (nonatomic, strong) AVAudioEngine *audioEngine;
+@property (nonatomic, strong) AVAudioPlayer *silentPlayer;
 + (instancetype)sharedInstance;
 @end
 
@@ -54,51 +54,66 @@ static BOOL hook_setCategory_mode_options_error(id self, SEL _cmd, AVAudioSessio
                                                      name:UIApplicationDidEnterBackgroundNotification
                                                    object:nil];
         [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(handleEnterBackground)
-                                                     name:UIApplicationWillResignActiveNotification
+                                                 selector:@selector(handleForeground)
+                                                     name:UIApplicationDidBecomeActiveNotification
                                                    object:nil];
     }
     return self;
 }
 
-- (void)handleEnterBackground {
-    [self startAudioSession];
-    [self playSilentAudio];
+- (void)handleForeground {
+    if (self.silentPlayer.isPlaying) {
+        [self.silentPlayer pause];
+    }
 }
 
-- (void)startAudioSession {
+- (void)handleEnterBackground {
     AVAudioSession *session = [AVAudioSession sharedInstance];
-    // Jangan timpa sesi jika WhatsApp sedang melakukan panggilan (PlayAndRecord)
     if ([session.category isEqualToString:AVAudioSessionCategoryPlayAndRecord]) {
         return;
     }
+
     [session setCategory:AVAudioSessionCategoryPlayback
              withOptions:AVAudioSessionCategoryOptionMixWithOthers
                    error:nil];
     [session setActive:YES error:nil];
+
+    if (!self.silentPlayer) {
+        NSData *wavData = [self createSilentWavData];
+        self.silentPlayer = [[AVAudioPlayer alloc] initWithData:wavData error:nil];
+        self.silentPlayer.numberOfLoops = -1;
+        self.silentPlayer.volume = 0.0;
+    }
+
+    if (!self.silentPlayer.isPlaying) {
+        [self.silentPlayer play];
+    }
 }
 
-- (void)playSilentAudio {
-    if (self.audioEngine.isRunning) return;
+// Membuat buffer WAV senyap 8000 Hz mono durasi 2 detik di memori
+- (NSData *)createSilentWavData {
+    int sampleRate = 8000;
+    int numSamples = sampleRate * 2;
+    int dataSize = numSamples * 2;
+    int fileSize = 36 + dataSize;
+    NSMutableData *data = [NSMutableData dataWithCapacity:44 + dataSize];
 
-    self.audioEngine = [[AVAudioEngine alloc] init];
-    AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:44100.0 channels:1];
-
-    AVAudioSourceNode *sourceNode = [[AVAudioSourceNode alloc] initWithRenderBlock:^OSStatus(BOOL *isSilence, const AudioTimeStamp *timestamp, AVAudioFrameCount frameCount, AudioBufferList *outputData) {
-        *isSilence = YES;
-        for (UInt32 i = 0; i < outputData->mNumberBuffers; i++) {
-            memset(outputData->mBuffers[i].mData, 0, outputData->mBuffers[i].mDataByteSize);
-        }
-        return noErr;
-    }];
-
-    [self.audioEngine attachNode:sourceNode];
-    [self.audioEngine connect:sourceNode to:self.audioEngine.outputNode format:format];
-    [self.audioEngine startAndReturnError:nil];
+    uint8_t header[44] = {
+        'R','I','F','F', fileSize & 0xff, (fileSize >> 8) & 0xff, (fileSize >> 16) & 0xff, (fileSize >> 24) & 0xff,
+        'W','A','V','E', 'f','m','t',' ', 16, 0, 0, 0, 1, 0, 1, 0,
+        sampleRate & 0xff, (sampleRate >> 8) & 0xff, 0, 0,
+        (sampleRate * 2) & 0xff, ((sampleRate * 2) >> 8) & 0xff, 0, 0,
+        2, 0, 16, 0, 'd','a','t','a',
+        dataSize & 0xff, (dataSize >> 8) & 0xff, (dataSize >> 16) & 0xff, (dataSize >> 24) & 0xff
+    };
+    [data appendBytes:header length:44];
+    [data increaseLengthBy:dataSize];
+    return data;
 }
 
 @end
 
+// 3. Entry Point saat WhatsApp dijalankan
 __attribute__((constructor))
 static void initBackgroundProcessMix(void) {
     Class cls = [AVAudioSession class];
