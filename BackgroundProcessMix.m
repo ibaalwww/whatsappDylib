@@ -6,7 +6,7 @@ static BOOL (*orig_setCategory_error)(id, SEL, AVAudioSessionCategory, NSError *
 static BOOL (*orig_setCategory_options_error)(id, SEL, AVAudioSessionCategory, AVAudioSessionCategoryOptions, NSError **);
 static BOOL (*orig_setCategory_mode_options_error)(id, SEL, AVAudioSessionCategory, AVAudioSessionMode, AVAudioSessionCategoryOptions, NSError **);
 
-// 1. Pengecualian untuk panggilan VoIP (PlayAndRecord) & pencegahan pause/ducking musik
+// 1. Pengecualian panggilan VoIP & perlindungan audio musik
 static AVAudioSessionCategoryOptions sanitizeOptions(AVAudioSessionCategory category, AVAudioSessionCategoryOptions options) {
     if ([category isEqualToString:AVAudioSessionCategoryPlayAndRecord]) {
         return options;
@@ -29,9 +29,12 @@ static BOOL hook_setCategory_mode_options_error(id self, SEL _cmd, AVAudioSessio
     return orig_setCategory_mode_options_error(self, _cmd, category, mode, sanitizeOptions(category, options), outError);
 }
 
-// 2. Keep-Alive Hemat Baterai menggunakan AVAudioPlayer 8 kHz Mono
+// 2. Keep-Alive Duty-Cycle Anti-Panas (5 detik ON / 8 detik OFF)
 @interface CustomBackgroundManager : NSObject
 @property (nonatomic, strong) AVAudioPlayer *silentPlayer;
+@property (nonatomic, strong) NSTimer *dutyTimer;
+@property (nonatomic, assign) BOOL isInBackground;
+@property (nonatomic, assign) BOOL isSessionConfigured;
 + (instancetype)sharedInstance;
 @end
 
@@ -62,21 +65,52 @@ static BOOL hook_setCategory_mode_options_error(id self, SEL _cmd, AVAudioSessio
 }
 
 - (void)handleForeground {
+    self.isInBackground = NO;
+    self.isSessionConfigured = NO;
+    [self.dutyTimer invalidate];
+    self.dutyTimer = nil;
     if (self.silentPlayer.isPlaying) {
         [self.silentPlayer pause];
     }
 }
 
 - (void)handleEnterBackground {
+    self.isInBackground = YES;
+    self.isSessionConfigured = NO;
+    [self triggerPulse];
+
+    // Siklus 13 detik (5 detik aktif + 8 detik tidur)
+    [self.dutyTimer invalidate];
+    self.dutyTimer = [NSTimer scheduledTimerWithTimeInterval:13.0
+                                                      target:self
+                                                    selector:@selector(triggerPulse)
+                                                    userInfo:nil
+                                                     repeats:YES];
+    self.dutyTimer.tolerance = 1.0; // Membantu iOS menggabungkan wakeup CPU agar lebih dingin
+}
+
+- (void)triggerPulse {
+    if (!self.isInBackground) return;
+
+    // Jeda otomatis jika Low Power Mode menyala untuk mencegah panas & baterai habis
+    if ([[NSProcessInfo processInfo] isLowPowerModeEnabled]) {
+        if (self.silentPlayer.isPlaying) [self.silentPlayer pause];
+        return;
+    }
+
     AVAudioSession *session = [AVAudioSession sharedInstance];
     if ([session.category isEqualToString:AVAudioSessionCategoryPlayAndRecord]) {
         return;
     }
 
-    [session setCategory:AVAudioSessionCategoryPlayback
-             withOptions:AVAudioSessionCategoryOptionMixWithOthers
-                   error:nil];
-    [session setActive:YES error:nil];
+    // Konfigurasi sesi cukup 1x saat masuk background agar mediaserverd tidak kerja berulang
+    if (!self.isSessionConfigured) {
+        [session setCategory:AVAudioSessionCategoryPlayback
+                 withOptions:AVAudioSessionCategoryOptionMixWithOthers
+                       error:nil];
+        [session setActive:YES error:nil];
+        self.isSessionConfigured = YES;
+    }
 
     if (!self.silentPlayer) {
         NSData *wavData = [self createSilentWavData];
@@ -88,12 +122,18 @@ static BOOL hook_setCategory_mode_options_error(id self, SEL _cmd, AVAudioSessio
     if (!self.silentPlayer.isPlaying) {
         [self.silentPlayer play];
     }
+
+    // Putar 5 detik lalu pause 8 detik agar hardware audio & CPU istirahat
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (self.isInBackground && self.silentPlayer.isPlaying) {
+            [self.silentPlayer pause];
+        }
+    });
 }
 
-// Membuat buffer WAV senyap 8000 Hz mono durasi 2 detik di memori
 - (NSData *)createSilentWavData {
     int sampleRate = 8000;
-    int numSamples = sampleRate * 2;
+    int numSamples = sampleRate * 5;
     int dataSize = numSamples * 2;
     int fileSize = 36 + dataSize;
     NSMutableData *data = [NSMutableData dataWithCapacity:44 + dataSize];
@@ -113,7 +153,7 @@ static BOOL hook_setCategory_mode_options_error(id self, SEL _cmd, AVAudioSessio
 
 @end
 
-// 3. Entry Point saat WhatsApp dijalankan
+// 3. Entry Point
 __attribute__((constructor))
 static void initBackgroundProcessMix(void) {
     Class cls = [AVAudioSession class];
