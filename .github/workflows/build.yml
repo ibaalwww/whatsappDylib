@@ -1,29 +1,58 @@
-name: Build BackgroundProcessMix Dylib
+name: Build iOS Dylibs
 
 on:
   push:
+    branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: macos-latest
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Compile iOS arm64 dylib
+      - name: Compile Dylibs (arm64)
         run: |
-          xcrun -sdk iphoneos clang -arch arm64 \
-            -dynamiclib \
-            -fobjc-arc \
-            -miphoneos-version-min=15.0 \
-            -framework Foundation \
-            -framework UIKit \
-            -framework AVFoundation \
-            -install_name @executable_path/Frameworks/BackgroundProcessMix.dylib \
-            BackgroundProcessMix.m -o BackgroundProcessMix.dylib
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
 
-      - name: Upload Dylib Artifact
+          # 1. Compile backgroundprocessibaalFix.dylib (Keep-Alive Ultra-Hemat + Fix Audio/VoIP)
+          clang -arch arm64 -isysroot "$SDK_PATH" -miphoneos-version-min=14.0 \
+            -dynamiclib -fobjc-arc \
+            -framework UIKit -framework AVFoundation \
+            -install_name @executable_path/Frameworks/backgroundprocessibaalFix.dylib \
+            BackgroundProcessMix.m -o backgroundprocessibaalFix.dylib
+
+          # 2. Compile FastAnim.dylib (Universal Fast Animation)
+          clang -arch arm64 -isysroot "$SDK_PATH" -miphoneos-version-min=14.0 \
+            -dynamiclib -fobjc-arc \
+            -framework UIKit -framework QuartzCore \
+            -install_name @executable_path/Frameworks/FastAnim.dylib \
+            FastAnim.m -o FastAnim.dylib
+
+          # Hapus signature bawaan compiler agar tidak konflik saat signing di ESign
+          codesign --remove-signature backgroundprocessibaalFix.dylib || true
+          codesign --remove-signature FastAnim.dylib || true
+
+          ls -lh *.dylib
+
+      - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: BackgroundProcessMix-dylib
-          path: BackgroundProcessMix.dylib
+          name: compiled-dylibs
+          path: |
+            backgroundprocessibaalFix.dylib
+            FastAnim.dylib
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build #${{ github.run_number }}
+          files: |
+            backgroundprocessibaalFix.dylib
+            FastAnim.dylib
