@@ -1,4 +1,4 @@
-name: Build iOS Dylibs (Ubuntu)
+name: Build All iOS Dylibs (Ubuntu)
 
 on:
   push:
@@ -22,12 +22,12 @@ jobs:
           sudo apt-get install -y clang lld git
           git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
 
-      - name: Cross-Compile Dylibs (arm64)
+      - name: Cross-Compile All Dylibs (arm64)
         run: |
           SDK_PATH=$(ls -d /tmp/sdks/iPhoneOS*.sdk | sort -V | tail -n 1)
           echo "Using SDK: $SDK_PATH"
 
-          # 1. Compile backgroundprocessibaalFix.dylib (5s ON / 2s OFF Anti-Delay)
+          # 1. Compile backgroundprocessibaalFix.dylib
           clang -target arm64-apple-ios14.0 \
             -isysroot "$SDK_PATH" \
             -fuse-ld=lld \
@@ -36,7 +36,7 @@ jobs:
             -Wl,-install_name,@executable_path/Frameworks/backgroundprocessibaalFix.dylib \
             BackgroundProcessMix.m -o backgroundprocessibaalFix.dylib
 
-          # 2. Compile FastAnim.dylib (Universal Fast Animation)
+          # 2. Compile FastAnim.dylib
           clang -target arm64-apple-ios14.0 \
             -isysroot "$SDK_PATH" \
             -fuse-ld=lld \
@@ -44,6 +44,15 @@ jobs:
             -framework UIKit -framework QuartzCore \
             -Wl,-install_name,@executable_path/Frameworks/FastAnim.dylib \
             FastAnim.m -o FastAnim.dylib
+
+          # 3. Compile TikTokLiteBoost.dylib
+          clang -target arm64-apple-ios14.0 \
+            -isysroot "$SDK_PATH" \
+            -fuse-ld=lld \
+            -dynamiclib -fobjc-arc -fmodules \
+            -framework UIKit -framework QuartzCore \
+            -Wl,-install_name,@executable_path/Frameworks/TikTokLiteBoost.dylib \
+            TikTokLiteBoost.m -o TikTokLiteBoost.dylib
 
           file *.dylib
           ls -lh *.dylib
@@ -55,6 +64,7 @@ jobs:
           path: |
             backgroundprocessibaalFix.dylib
             FastAnim.dylib
+            TikTokLiteBoost.dylib
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -64,3 +74,4 @@ jobs:
           files: |
             backgroundprocessibaalFix.dylib
             FastAnim.dylib
+            TikTokLiteBoost.dylib
