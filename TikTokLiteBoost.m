@@ -22,18 +22,24 @@ static BOOL isBlockedAnalyticsURL(NSURL *url) {
 }
 
 static NSURLSessionDataTask * hook_dataTaskWithRequest(id self, SEL _cmd, NSURLRequest *request, void (^completionHandler)(NSData *, NSURLResponse *, NSError *)) {
-    if (isBlockedAnalyticsURL(request.URL)) {
+    if (request.URL && isBlockedAnalyticsURL(request.URL)) {
         NSURLRequest *emptyReq = [NSURLRequest requestWithURL:[NSURL URLWithString:@"about:blank"]];
         return orig_dataTaskWithRequest(self, _cmd, emptyReq, completionHandler);
     }
     return orig_dataTaskWithRequest(self, _cmd, request, completionHandler);
 }
 
-static void cleanAndOptimize(void) {
+static void flushMemoryOnly(void) {
     NSURLCache *sharedCache = [NSURLCache sharedURLCache];
-    [sharedCache setMemoryCapacity:5 * 1024 * 1024];
-    [sharedCache setDiskCapacity:30 * 1024 * 1024];
-    [sharedCache removeAllCachedResponses];
+    // Kosongkan RAM saja tanpa menghapus disk cache agar tidak download ulang thumbnail terus-menerus
+    [sharedCache setMemoryCapacity:0];
+    [sharedCache setMemoryCapacity:6 * 1024 * 1024]; // Setel ulang batas RAM maksimal 6 MB
+}
+
+static void applyInitialOptimization(void) {
+    NSURLCache *sharedCache = [NSURLCache sharedURLCache];
+    [sharedCache setMemoryCapacity:6 * 1024 * 1024];
+    [sharedCache setDiskCapacity:35 * 1024 * 1024];
 
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if ([scene isKindOfClass:[UIWindowScene class]]) {
@@ -61,21 +67,21 @@ static void initTikTokUltraBoost(void) {
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification * _Nonnull note) {
-        cleanAndOptimize();
+        applyInitialOptimization();
     }];
 
     [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification * _Nonnull note) {
-        [[NSURLCache sharedURLCache] removeAllCachedResponses];
+        flushMemoryOnly();
     }];
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        cleanAndOptimize();
-        [NSTimer scheduledTimerWithTimeInterval:45.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
+        applyInitialOptimization();
+        [NSTimer scheduledTimerWithTimeInterval:60.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
             if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
-                [[NSURLCache sharedURLCache] removeAllCachedResponses];
+                flushMemoryOnly();
             }
         }];
     });
