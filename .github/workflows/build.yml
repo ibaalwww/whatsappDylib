@@ -24,7 +24,7 @@ jobs:
 
       - name: Cross-Compile Dylibs (arm64)
         run: |
-          SDK_PATH=$(ls -d /tmp/sdks/iPhoneOS*.sdk | tail -n 1)
+          SDK_PATH=$(ls -d /tmp/sdks/iPhoneOS*.sdk | sort -V | tail -n 1)
           echo "Using SDK: $SDK_PATH"
 
           # 1. Compile backgroundprocessibaalFix.dylib (5s ON / 2s OFF Anti-Delay)
