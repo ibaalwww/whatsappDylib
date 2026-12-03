@@ -22,11 +22,11 @@ static NSTimeInterval hook_animationDuration(id self, SEL _cmd) {
     return (d > 0.05 && d < 1.2) ? (d * 0.45) : d;
 }
 
-// 2. Hilangkan jeda sentuhan jari pada semua UIScrollView / UITableView / UICollectionView
+// 2. Hilangkan jeda sentuhan jari & atur inertia scroll super licin (0.999)
 static void optimizeScrollView(UIScrollView *scrollView) {
     scrollView.delaysContentTouches = NO;
     scrollView.canCancelContentTouches = YES;
-    scrollView.decelerationRate = UIScrollViewDecelerationRateFast;
+    scrollView.decelerationRate = 0.999;
 }
 
 static id hook_scrollInitWithFrame(id self, SEL _cmd, CGRect frame) {
@@ -49,7 +49,7 @@ static void deepMemoryRelief(void) {
     malloc_zone_pressure_relief(NULL, 0);
 }
 
-// 4. Bersihkan Library/Caches & tmp dengan aman jika > 250 MB (aman untuk database chat & sesi Watusi)
+// 4. Bersihkan Library/Caches & tmp dengan aman jika > 250 MB
 static void cleanSafeLibraryCacheIfNeeded(void) {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
         NSFileManager *fm = [NSFileManager defaultManager];
@@ -68,7 +68,6 @@ static void cleanSafeLibraryCacheIfNeeded(void) {
             }
         }
 
-        // Jalankan pembersihan hanya jika total cache menumpuk lebih dari 250 MB
         if (totalSize > 250ULL * 1024ULL * 1024ULL) {
             for (NSString *dir in targetDirs) {
                 if (dir.length == 0) continue;
@@ -93,7 +92,6 @@ static void boostAllWindows(void) {
             UIWindowScene *windowScene = (UIWindowScene *)scene;
             for (UIWindow *window in windowScene.windows) {
                 window.layer.speed = 2.2f;
-                window.layer.drawsAsynchronously = YES;
                 window.layer.shouldRasterize = NO;
             }
         }
@@ -114,7 +112,7 @@ static void initUltimateBoost(void) {
         method_setImplementation(mGetDur, (IMP)hook_animationDuration);
     }
 
-    // Hook UIScrollView touch delay
+    // Hook UIScrollView touch delay & decelerationRate
     Class svCls = [UIScrollView class];
     Method mSvFrame = class_getInstanceMethod(svCls, @selector(initWithFrame:));
     Method mSvCoder = class_getInstanceMethod(svCls, @selector(initWithCoder:));
