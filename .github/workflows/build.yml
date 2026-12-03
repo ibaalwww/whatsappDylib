@@ -1,4 +1,4 @@
-name: Build All iOS Dylibs (Ubuntu)
+name: Build Final iOS Dylibs (Ubuntu)
 
 on:
   push:
@@ -27,7 +27,7 @@ jobs:
           SDK_PATH=$(ls -d /tmp/sdks/iPhoneOS*.sdk | sort -V | tail -n 1)
           echo "Using SDK: $SDK_PATH"
 
-          # 1. Compile backgroundprocessibaalFix.dylib
+          # 1. Compile backgroundprocessibaalFix.dylib (WhatsApp Keep-Alive & Call Auto-Release)
           clang -target arm64-apple-ios14.0 \
             -isysroot "$SDK_PATH" \
             -fuse-ld=lld \
@@ -36,16 +36,16 @@ jobs:
             -Wl,-install_name,@executable_path/Frameworks/backgroundprocessibaalFix.dylib \
             BackgroundProcessMix.m -o backgroundprocessibaalFix.dylib
 
-          # 2. Compile FastAnim.dylib
+          # 2. Compile iPhone11UltimateBoost.dylib (Main Boost + FastAnim + Safe Cache Cleaner)
           clang -target arm64-apple-ios14.0 \
             -isysroot "$SDK_PATH" \
             -fuse-ld=lld \
             -dynamiclib -fobjc-arc -fmodules \
             -framework UIKit -framework QuartzCore \
-            -Wl,-install_name,@executable_path/Frameworks/FastAnim.dylib \
-            FastAnim.m -o FastAnim.dylib
+            -Wl,-install_name,@executable_path/Frameworks/iPhone11UltimateBoost.dylib \
+            iPhone11UltimateBoost.m -o iPhone11UltimateBoost.dylib
 
-          # 3. Compile TikTokLiteBoost.dylib
+          # 3. Compile TikTokLiteBoost.dylib (TikTok Deep Video Cache Cleaner)
           clang -target arm64-apple-ios14.0 \
             -isysroot "$SDK_PATH" \
             -fuse-ld=lld \
@@ -60,10 +60,10 @@ jobs:
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: compiled-dylibs
+          name: final-dylibs
           path: |
             backgroundprocessibaalFix.dylib
-            FastAnim.dylib
+            iPhone11UltimateBoost.dylib
             TikTokLiteBoost.dylib
 
       - name: Create GitHub Release
@@ -73,5 +73,5 @@ jobs:
           name: Build #${{ github.run_number }}
           files: |
             backgroundprocessibaalFix.dylib
-            FastAnim.dylib
+            iPhone11UltimateBoost.dylib
             TikTokLiteBoost.dylib
