@@ -1,42 +1,66 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 
-static const float kAnimationSpeedMultiplier = 1.6f; // 1.0 = normal, 1.6 = 60% lebih cepat
+static void (*orig_setAnimationDuration)(id, SEL, NSTimeInterval);
+static NSTimeInterval (*orig_animationDuration)(id, SEL);
 
-static void applySpeedToAllWindows(void) {
+// 1. Pangkas durasi animasi standar UIKit (buka chat, popup, keyboard, pindah tab) menjadi 40% dari aslinya
+static void hook_setAnimationDuration(id self, SEL _cmd, NSTimeInterval duration) {
+    if (duration > 0.05 && duration < 1.5) {
+        duration = duration * 0.40;
+    }
+    orig_setAnimationDuration(self, _cmd, duration);
+}
+
+static NSTimeInterval hook_animationDuration(id self, SEL _cmd) {
+    NSTimeInterval d = orig_animationDuration(self, _cmd);
+    return (d > 0.05 && d < 1.5) ? (d * 0.40) : d;
+}
+
+static void boostAllWindows(void) {
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if ([scene isKindOfClass:[UIWindowScene class]]) {
             UIWindowScene *windowScene = (UIWindowScene *)scene;
             for (UIWindow *window in windowScene.windows) {
-                if (window.layer.speed != kAnimationSpeedMultiplier) {
-                    window.layer.speed = kAnimationSpeedMultiplier;
-                }
+                // Speed 2.4x: sangat responsif tapi transisi scroll tetap mulus
+                window.layer.speed = 2.4f;
+                window.layer.drawsAsynchronously = YES;
             }
         }
     }
 }
 
 __attribute__((constructor))
-static void initFastAnimation(void) {
+static void initFastAnimTurbo(void) {
+    // Hook durasi animasi UIView klasik agar transisi antar halaman langsung instan
+    Class viewMeta = object_getClass([UIView class]);
+    Method mSetDur = class_getClassMethod([UIView class], @selector(setAnimationDuration:));
+    Method mGetDur = class_getClassMethod([UIView class], @selector(animationDuration));
+
+    if (mSetDur && mGetDur) {
+        orig_setAnimationDuration = (void (*)(id, SEL, NSTimeInterval))method_getImplementation(mSetDur);
+        orig_animationDuration = (NSTimeInterval (*)(id, SEL))method_getImplementation(mGetDur);
+        method_setImplementation(mSetDur, (IMP)hook_setAnimationDuration);
+        method_setImplementation(mGetDur, (IMP)hook_animationDuration);
+    }
+
+    // Percepat juga kecepatan transaksi CoreAnimation global
+    [CATransaction setAnimationDuration:0.12];
+
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
 
-    // Terapkan otomatis setiap kali window baru aktif atau aplikasi dibuka kembali
     [nc addObserverForName:UIWindowDidBecomeKeyNotification
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification * _Nonnull note) {
-        applySpeedToAllWindows();
+        boostAllWindows();
     }];
 
     [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification * _Nonnull note) {
-        applySpeedToAllWindows();
+        boostAllWindows();
     }];
-
-    // Cadangan untuk aplikasi berat yang telat merender window utama saat startup
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        applySpeedToAllWindows();
-    });
 }
