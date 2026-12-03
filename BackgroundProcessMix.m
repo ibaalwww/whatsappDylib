@@ -6,7 +6,16 @@ static BOOL (*orig_setCategory_error)(id, SEL, NSString *, NSError **);
 static BOOL (*orig_setCategory_options_error)(id, SEL, NSString *, AVAudioSessionCategoryOptions, NSError **);
 static BOOL (*orig_setCategory_mode_options_error)(id, SEL, NSString *, NSString *, AVAudioSessionCategoryOptions, NSError **);
 
-// 1. Pengecualian panggilan VoIP & perlindungan audio musik
+@interface CustomBackgroundManager : NSObject
+@property (nonatomic, strong) AVAudioPlayer *silentPlayer;
+@property (nonatomic, strong) NSTimer *dutyTimer;
+@property (nonatomic, strong) NSDate *backgroundStartTime;
+@property (nonatomic, assign) BOOL isInBackground;
+@property (nonatomic, assign) BOOL isSessionConfigured;
++ (instancetype)sharedInstance;
+- (void)stopImmediatelyForCall;
+@end
+
 static AVAudioSessionCategoryOptions sanitizeOptions(NSString *category, AVAudioSessionCategoryOptions options) {
     if ([category isEqualToString:AVAudioSessionCategoryPlayAndRecord]) {
         return options;
@@ -16,27 +25,25 @@ static AVAudioSessionCategoryOptions sanitizeOptions(NSString *category, AVAudio
 
 static BOOL hook_setCategory_error(id self, SEL _cmd, NSString *category, NSError **outError) {
     if ([category isEqualToString:AVAudioSessionCategoryPlayAndRecord]) {
+        [[CustomBackgroundManager sharedInstance] stopImmediatelyForCall];
         return orig_setCategory_error(self, _cmd, category, outError);
     }
     return orig_setCategory_options_error(self, @selector(setCategory:withOptions:error:), category, AVAudioSessionCategoryOptionMixWithOthers, outError);
 }
 
 static BOOL hook_setCategory_options_error(id self, SEL _cmd, NSString *category, AVAudioSessionCategoryOptions options, NSError **outError) {
+    if ([category isEqualToString:AVAudioSessionCategoryPlayAndRecord]) {
+        [[CustomBackgroundManager sharedInstance] stopImmediatelyForCall];
+    }
     return orig_setCategory_options_error(self, _cmd, category, sanitizeOptions(category, options), outError);
 }
 
 static BOOL hook_setCategory_mode_options_error(id self, SEL _cmd, NSString *category, NSString *mode, AVAudioSessionCategoryOptions options, NSError **outError) {
+    if ([category isEqualToString:AVAudioSessionCategoryPlayAndRecord]) {
+        [[CustomBackgroundManager sharedInstance] stopImmediatelyForCall];
+    }
     return orig_setCategory_mode_options_error(self, _cmd, category, mode, sanitizeOptions(category, options), outError);
 }
-
-// 2. Keep-Alive Duty-Cycle Anti-Delay & Anti-Panas (5 detik ON / 2 detik OFF)
-@interface CustomBackgroundManager : NSObject
-@property (nonatomic, strong) AVAudioPlayer *silentPlayer;
-@property (nonatomic, strong) NSTimer *dutyTimer;
-@property (nonatomic, assign) BOOL isInBackground;
-@property (nonatomic, assign) BOOL isSessionConfigured;
-+ (instancetype)sharedInstance;
-@end
 
 @implementation CustomBackgroundManager
 
@@ -52,21 +59,43 @@ static BOOL hook_setCategory_mode_options_error(id self, SEL _cmd, NSString *cat
 - (instancetype)init {
     self = [super init];
     if (self) {
-        [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(handleEnterBackground)
-                                                     name:UIApplicationDidEnterBackgroundNotification
-                                                   object:nil];
-        [[NSNotificationCenter defaultCenter] addObserver:self
-                                                 selector:@selector(handleForeground)
-                                                     name:UIApplicationDidBecomeActiveNotification
-                                                   object:nil];
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserver:self
+               selector:@selector(handleEnterBackground)
+                   name:UIApplicationDidEnterBackgroundNotification
+                 object:nil];
+        [nc addObserver:self
+               selector:@selector(handleForeground)
+                   name:UIApplicationDidBecomeActiveNotification
+                 object:nil];
+        [nc addObserver:self
+               selector:@selector(handleAudioInterruption:)
+                   name:AVAudioSessionInterruptionNotification
+                 object:nil];
     }
     return self;
+}
+
+- (void)stopImmediatelyForCall {
+    self.isSessionConfigured = NO;
+    [self.dutyTimer invalidate];
+    self.dutyTimer = nil;
+    if (self.silentPlayer.isPlaying) {
+        [self.silentPlayer stop];
+    }
+}
+
+- (void)handleAudioInterruption:(NSNotification *)note {
+    NSUInteger type = [note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
+    if (type == AVAudioSessionInterruptionTypeBegan) {
+        [self stopImmediatelyForCall];
+    }
 }
 
 - (void)handleForeground {
     self.isInBackground = NO;
     self.isSessionConfigured = NO;
+    self.backgroundStartTime = nil;
     [self.dutyTimer invalidate];
     self.dutyTimer = nil;
     if (self.silentPlayer.isPlaying) {
@@ -77,23 +106,36 @@ static BOOL hook_setCategory_mode_options_error(id self, SEL _cmd, NSString *cat
 - (void)handleEnterBackground {
     self.isInBackground = YES;
     self.isSessionConfigured = NO;
+    self.backgroundStartTime = [NSDate date];
     [self triggerPulse];
 
     [self.dutyTimer invalidate];
-    // Total siklus 7 detik (5 detik aktif + 2 detik jeda) agar koneksi socket tetap terjaga tanpa delay
-    self.dutyTimer = [NSTimer scheduledTimerWithTimeInterval:7.0
+    self.dutyTimer = [NSTimer scheduledTimerWithTimeInterval:25.0
                                                       target:self
                                                     selector:@selector(triggerPulse)
                                                     userInfo:nil
                                                      repeats:YES];
-    self.dutyTimer.tolerance = 0.5;
+    self.dutyTimer.tolerance = 2.0;
 }
 
 - (void)triggerPulse {
     if (!self.isInBackground) return;
 
+    if ([[NSProcessInfo processInfo] isLowPowerModeEnabled]) {
+        if (self.silentPlayer.isPlaying) [self.silentPlayer pause];
+        return;
+    }
+
+    if (self.backgroundStartTime && [[NSDate date] timeIntervalSinceDate:self.backgroundStartTime] > 1800.0) {
+        [self.dutyTimer invalidate];
+        self.dutyTimer = nil;
+        if (self.silentPlayer.isPlaying) [self.silentPlayer pause];
+        return;
+    }
+
     AVAudioSession *session = [AVAudioSession sharedInstance];
     if ([session.category isEqualToString:AVAudioSessionCategoryPlayAndRecord]) {
+        [self stopImmediatelyForCall];
         return;
     }
 
@@ -116,7 +158,7 @@ static BOOL hook_setCategory_mode_options_error(id self, SEL _cmd, NSString *cat
         [self.silentPlayer play];
     }
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (self.isInBackground && self.silentPlayer.isPlaying) {
             [self.silentPlayer pause];
         }
@@ -125,7 +167,7 @@ static BOOL hook_setCategory_mode_options_error(id self, SEL _cmd, NSString *cat
 
 - (NSData *)createSilentWavData {
     int sampleRate = 8000;
-    int numSamples = sampleRate * 5;
+    int numSamples = sampleRate * 3;
     int dataSize = numSamples * 2;
     int fileSize = 36 + dataSize;
     NSMutableData *data = [NSMutableData dataWithCapacity:44 + dataSize];
@@ -145,7 +187,6 @@ static BOOL hook_setCategory_mode_options_error(id self, SEL _cmd, NSString *cat
 
 @end
 
-// 3. Entry Point
 __attribute__((constructor))
 static void initBackgroundProcessMix(void) {
     Class cls = [AVAudioSession class];
