@@ -6,8 +6,8 @@
 
 static void (*orig_setAnimationDuration)(id, SEL, NSTimeInterval);
 static NSTimeInterval (*orig_animationDuration)(id, SEL);
-static instancetype (*orig_scrollInitWithFrame)(id, SEL, CGRect);
-static instancetype (*orig_scrollInitWithCoder)(id, SEL, NSCoder *);
+static id (*orig_scrollInitWithFrame)(id, SEL, CGRect);
+static id (*orig_scrollInitWithCoder)(id, SEL, NSCoder *);
 
 // 1. Pangkas durasi animasi UIView standar agar navigasi & keyboard instan
 static void hook_setAnimationDuration(id self, SEL _cmd, NSTimeInterval duration) {
@@ -29,13 +29,13 @@ static void optimizeScrollView(UIScrollView *scrollView) {
     scrollView.decelerationRate = UIScrollViewDecelerationRateFast;
 }
 
-static instancetype hook_scrollInitWithFrame(id self, SEL _cmd, CGRect frame) {
+static id hook_scrollInitWithFrame(id self, SEL _cmd, CGRect frame) {
     UIScrollView *sv = orig_scrollInitWithFrame(self, _cmd, frame);
     if (sv) optimizeScrollView(sv);
     return sv;
 }
 
-static instancetype hook_scrollInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
+static id hook_scrollInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
     UIScrollView *sv = orig_scrollInitWithCoder(self, _cmd, coder);
     if (sv) optimizeScrollView(sv);
     return sv;
@@ -74,7 +74,6 @@ static void cleanSafeLibraryCacheIfNeeded(void) {
                 if (dir.length == 0) continue;
                 NSArray *contents = [fm contentsOfDirectoryAtPath:dir error:nil];
                 for (NSString *item in contents) {
-                    // Lewati folder penting jika ada di dalam Caches
                     if ([item containsString:@"WebKit"] || [item containsString:@"Snapshots"]) {
                         continue;
                     }
@@ -120,11 +119,11 @@ static void initUltimateBoost(void) {
     Method mSvFrame = class_getInstanceMethod(svCls, @selector(initWithFrame:));
     Method mSvCoder = class_getInstanceMethod(svCls, @selector(initWithCoder:));
     if (mSvFrame) {
-        orig_scrollInitWithFrame = (instancetype (*)(id, SEL, CGRect))method_getImplementation(mSvFrame);
+        orig_scrollInitWithFrame = (id (*)(id, SEL, CGRect))method_getImplementation(mSvFrame);
         method_setImplementation(mSvFrame, (IMP)hook_scrollInitWithFrame);
     }
     if (mSvCoder) {
-        orig_scrollInitWithCoder = (instancetype (*)(id, SEL, NSCoder *))method_getImplementation(mSvCoder);
+        orig_scrollInitWithCoder = (id (*)(id, SEL, NSCoder *))method_getImplementation(mSvCoder);
         method_setImplementation(mSvCoder, (IMP)hook_scrollInitWithCoder);
     }
 
