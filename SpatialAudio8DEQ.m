@@ -33,8 +33,9 @@ typedef struct nlist nlist_t;
 typedef NS_ENUM(NSInteger, AudioEQPresetMode) {
     AudioEQPresetModeOff = 0,
     AudioEQPresetModeBassClarity = 1,
-    AudioEQPresetModeSpatial8D = 2,
-    AudioEQPresetModeCustomLua = 3
+    AudioEQPresetModeSpatialWide = 2,
+    AudioEQPresetModeSpatial8D = 3,
+    AudioEQPresetModeCustomLua = 4
 };
 
 typedef enum {
@@ -55,28 +56,32 @@ typedef struct {
 // =========================================================================
 // Global DSP State & Diagnostics Counters
 // =========================================================================
-static volatile AudioEQPresetMode g_audioMode = AudioEQPresetModeSpatial8D;
+static volatile AudioEQPresetMode g_audioMode = AudioEQPresetModeSpatialWide;
 static float g_orbitPhase = 0.0f;
-static float g_orbitDurationSec = 5.5f;
-static float g_preampLinear = 0.90f;
-static BOOL g_luaSpatial8D = YES;
+static float g_orbitDurationSec = 6.5f;
+static float g_preampLinear = 0.67f; // ~ -3.5 dB headroom aman untuk Lossless
+static BOOL g_luaSpatial8D = NO;
 static char g_customPresetName[64] = "Custom Lua";
 
 static BiquadBand g_bands[MAX_EQ_BANDS];
 static volatile int g_bandCount = 0;
 static float g_currentSampleRate = 44100.0f;
 
+// Smooth binaural head-shadow & crossfeed state (tanpa delay kaleng/comb-filter)
 static float g_headShadowL = 0.0f;
 static float g_headShadowR = 0.0f;
-static float g_reverbBufL[2048];
-static float g_reverbBufR[2048];
-static int g_reverbIdx = 0;
+static float g_xfeedL = 0.0f;
+static float g_xfeedR = 0.0f;
 
 // Diagnostic Counters
 static volatile uint64_t g_cntEngineStarts = 0;
 static volatile uint64_t g_cntEngineFrames = 0;
 static volatile uint64_t g_cntAVPlayerItems = 0;
+static volatile uint64_t g_cntTapPrepare = 0;
+static volatile uint64_t g_cntTapFinalize = 0;
 static volatile uint64_t g_cntAVPlayerTapFrames = 0;
+static volatile uint64_t g_cntMixOverwrites = 0;
+static volatile uint64_t g_cntMicroSeeks = 0;
 static volatile uint64_t g_cntSBRCalls = 0;
 static volatile uint64_t g_cntSBRFrames = 0;
 static volatile uint32_t g_lastSBRFormatID = 0;
@@ -85,10 +90,24 @@ static volatile uint64_t g_cntAUCallbackFrames = 0;
 static volatile uint64_t g_cntAQFrames = 0;
 static volatile uint64_t g_cntAVAudioPlayerCalls = 0;
 static volatile int g_activeEngineHit = 0; // 1=AVAudioEngine, 2=AVPlayerTap, 3=SampleBuffer, 4=AudioUnit, 5=AudioQueue
+static volatile uint32_t g_lastTapCh = 0;
+static volatile uint32_t g_lastTapBits = 0;
+static char g_lastAssetInfo[96] = "none";
 
 // =========================================================================
-// Biquad EQ & Binaural 8D DSP Engine
+// Biquad EQ & Clean Audiophile Spatial / 8D DSP Engine
 // =========================================================================
+static void resetDSPFilterStates(void) {
+    for (int b = 0; b < MAX_EQ_BANDS; b++) {
+        g_bands[b].x1[0] = g_bands[b].x1[1] = 0.0f;
+        g_bands[b].x2[0] = g_bands[b].x2[1] = 0.0f;
+        g_bands[b].y1[0] = g_bands[b].y1[1] = 0.0f;
+        g_bands[b].y2[0] = g_bands[b].y2[1] = 0.0f;
+    }
+    g_headShadowL = g_headShadowR = 0.0f;
+    g_xfeedL = g_xfeedR = 0.0f;
+}
+
 static void computeBiquadCoeff(BiquadBand *b, float fs) {
     if (fs <= 0.0f) fs = 44100.0f;
     float freq = fmaxf(20.0f, fminf(b->freq, fs * 0.45f));
@@ -133,17 +152,19 @@ static void computeBiquadCoeff(BiquadBand *b, float fs) {
     b->a2 = a2 / a0;
 }
 
-static void loadDefaultBuiltInBands(float fs) {
+// Preset bawaan bersih & presisi untuk audio Lossless (tanpa clipping / mendem)
+static void loadDefaultLosslessBands(float fs) {
     g_bandCount = 0;
-    g_preampLinear = 0.88f;
-    g_orbitDurationSec = 5.5f;
+    g_preampLinear = powf(10.0f, -3.5f / 20.0f); // -3.5 dB headroom bersih
+    g_orbitDurationSec = 6.5f;
 
     memset(g_bands, 0, sizeof(g_bands));
-    g_bands[0] = (BiquadBand){ .type = BandTypeLowShelf,  .freq = 90.0f,   .gain = 8.5f, .q = 0.71f };
-    g_bands[1] = (BiquadBand){ .type = BandTypeHighShelf, .freq = 9000.0f, .gain = 4.5f, .q = 0.71f };
-    computeBiquadCoeff(&g_bands[0], fs);
-    computeBiquadCoeff(&g_bands[1], fs);
-    g_bandCount = 2;
+    g_bands[0] = (BiquadBand){ .type = BandTypeLowShelf,  .freq = 60.0f,    .gain = 4.0f,  .q = 0.71f }; // Sub-bass dalam & empuk
+    g_bands[1] = (BiquadBand){ .type = BandTypePeaking,   .freq = 320.0f,   .gain = -1.2f, .q = 1.30f }; // Bersihkan kesan mendem
+    g_bands[2] = (BiquadBand){ .type = BandTypeHighShelf, .freq = 10500.0f, .gain = 2.2f,  .q = 0.71f }; // Detail treble Lossless
+    for (int i = 0; i < 3; i++) computeBiquadCoeff(&g_bands[i], fs);
+    resetDSPFilterStates();
+    g_bandCount = 3;
 }
 
 static BOOL parseAndApplyLuaFile(NSString *filePath, float fs) {
@@ -178,7 +199,7 @@ static BOOL parseAndApplyLuaFile(NSString *filePath, float fs) {
         spatial = [[[clean substringWithRange:[spatMatch rangeAtIndex:1]] lowercaseString] isEqualToString:@"true"];
     }
 
-    float orbit = 5.5f;
+    float orbit = 6.5f;
     NSRegularExpression *orbRegex = [NSRegularExpression regularExpressionWithPattern:@"orbit_speed\\s*=\\s*([0-9]*\\.?[0-9]+)" options:NSRegularExpressionCaseInsensitive error:nil];
     NSTextCheckingResult *orbMatch = [orbRegex firstMatchInString:clean options:0 range:NSMakeRange(0, clean.length)];
     if (orbMatch && orbMatch.numberOfRanges > 1) {
@@ -235,6 +256,7 @@ static BOOL parseAndApplyLuaFile(NSString *filePath, float fs) {
     g_preampLinear = powf(10.0f, preampDB / 20.0f);
     g_luaSpatial8D = spatial;
     g_orbitDurationSec = orbit;
+    resetDSPFilterStates();
     g_bandCount = count;
     g_audioMode = AudioEQPresetModeCustomLua;
     return YES;
@@ -252,6 +274,8 @@ static inline float processAllBandsSample(int ch, float sample) {
         BiquadBand *f = &g_bands[b];
         float y = f->b0 * s + f->b1 * f->x1[ch] + f->b2 * f->x2[ch]
                             - f->a1 * f->y1[ch] - f->a2 * f->y2[ch];
+        // Lindungi dari denormal / NaN saat sample rate berubah drastis
+        if (!isfinite(y)) y = 0.0f;
         f->x2[ch] = f->x1[ch];
         f->x1[ch] = s;
         f->y2[ch] = f->y1[ch];
@@ -262,44 +286,47 @@ static inline float processAllBandsSample(int ch, float sample) {
 }
 
 static inline float softLimiter(float s) {
-    if (s > 0.96f) return 0.96f + 0.04f * tanhf((s - 0.96f) * 8.0f);
-    if (s < -0.96f) return -0.96f + 0.04f * tanhf((s + 0.96f) * 8.0f);
+    if (!isfinite(s)) return 0.0f;
+    if (s > 0.95f) return 0.95f + 0.05f * tanhf((s - 0.95f) * 6.0f);
+    if (s < -0.95f) return -0.95f + 0.05f * tanhf((s + 0.95f) * 6.0f);
     return s;
 }
 
-static inline void processStereoFrameDSP(float *lInOut, float *rInOut, BOOL enable8D, float angularStep) {
+static inline void processStereoFrameDSP(float *lInOut, float *rInOut, AudioEQPresetMode mode, float angularStep) {
     float l = processAllBandsSample(0, *lInOut);
     float r = processAllBandsSample(1, *rInOut);
 
-    if (enable8D) {
+    if (mode == AudioEQPresetModeSpatialWide) {
+        // Mid-Side Stereo Widener bersih (ala panggung/Dolby tanpa gema kaleng)
+        float mid  = 0.5f * (l + r);
+        float side = 0.5f * (l - r) * 1.42f; // Lebarkan soundstage stereo secara natural
+        // Crossfeed halus frekuensi rendah agar tetap nyaman di earphone
+        g_xfeedL += 0.08f * (l - g_xfeedL);
+        g_xfeedR += 0.08f * (r - g_xfeedR);
+        l = (mid + side) + 0.06f * g_xfeedR;
+        r = (mid - side) + 0.06f * g_xfeedL;
+    } else if (mode == AudioEQPresetModeSpatial8D || (mode == AudioEQPresetModeCustomLua && g_luaSpatial8D)) {
+        // Smooth Binaural 8D Orbit (tanpa delay 2048-sample yang bikin gema kaleng)
         g_orbitPhase += angularStep;
         if (g_orbitPhase > 2.0f * (float)M_PI) g_orbitPhase -= 2.0f * (float)M_PI;
 
         float pan = sinf(g_orbitPhase);   // -1 (kiri) -> +1 (kanan)
         float depth = cosf(g_orbitPhase); // +1 (depan) -> -1 (belakang kepala)
 
-        // Panning kontras kuat agar putaran 8D langsung terasa jelas di earphone
-        float gainL = 0.58f - 0.50f * pan;
-        float gainR = 0.58f + 0.50f * pan;
+        // Panning binaural halus namun jelas terasa berputar
+        float gainL = 0.62f - 0.42f * pan;
+        float gainR = 0.62f + 0.42f * pan;
 
-        // Head-shadow low-pass saat sumber berada di belakang kepala
-        float rearMuffle = (depth < 0.0f) ? (0.42f * (-depth)) : 0.0f;
+        // Head-shadow low-pass lembut saat suara lewat belakang kepala
+        float rearMuffle = (depth < 0.0f) ? (0.30f * (-depth)) : 0.0f;
         g_headShadowL += (1.0f - rearMuffle) * (l - g_headShadowL);
         g_headShadowR += (1.0f - rearMuffle) * (r - g_headShadowR);
 
-        float shapedL = g_headShadowL * gainL;
-        float shapedR = g_headShadowR * gainR;
-
-        // Pantulan ruang 3D (micro hall reverb)
-        int readIdx = (g_reverbIdx + 1) & 2047;
-        float revL = g_reverbBufR[readIdx] * 0.24f;
-        float revR = g_reverbBufL[readIdx] * 0.24f;
-        g_reverbBufL[g_reverbIdx] = shapedL + revL * 0.35f;
-        g_reverbBufR[g_reverbIdx] = shapedR + revR * 0.35f;
-        g_reverbIdx = readIdx;
-
-        l = shapedL + revL;
-        r = shapedR + revR;
+        // Lebar stereo lembut + crossfeed natural
+        float mid  = 0.5f * (g_headShadowL + g_headShadowR);
+        float side = 0.5f * (g_headShadowL - g_headShadowR) * 1.25f;
+        l = (mid + side) * gainL + 0.08f * g_headShadowR;
+        r = (mid - side) * gainR + 0.08f * g_headShadowL;
     }
 
     *lInOut = softLimiter(l);
@@ -311,13 +338,15 @@ static inline void processStereoFrameDSP(float *lInOut, float *rInOut, BOOL enab
 // =========================================================================
 static void processPCMBufferList(AudioBufferList *abl, const AudioStreamBasicDescription *asbd, UInt32 inNumberFrames) {
     if (!abl || !asbd || inNumberFrames == 0) return;
-    if (g_audioMode == AudioEQPresetModeOff || g_bandCount <= 0) return;
+    AudioEQPresetMode mode = g_audioMode;
+    if (mode == AudioEQPresetModeOff || g_bandCount <= 0) return;
     if (asbd->mFormatID != kAudioFormatLinearPCM) return;
 
     float fs = asbd->mSampleRate > 0 ? (float)asbd->mSampleRate : 44100.0f;
     if (fabsf(fs - g_currentSampleRate) > 1.0f) {
         g_currentSampleRate = fs;
         for (int b = 0; b < g_bandCount; b++) computeBiquadCoeff(&g_bands[b], fs);
+        resetDSPFilterStates();
     }
 
     BOOL isFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
@@ -325,37 +354,31 @@ static void processPCMBufferList(AudioBufferList *abl, const AudioStreamBasicDes
     BOOL isNonInterleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
     UInt32 bits = asbd->mBitsPerChannel;
     UInt32 ch = asbd->mChannelsPerFrame;
-
-    BOOL enable8D = (g_audioMode == AudioEQPresetModeSpatial8D) ||
-                    (g_audioMode == AudioEQPresetModeCustomLua && g_luaSpatial8D);
     float angularStep = (2.0f * (float)M_PI) / (fs * g_orbitDurationSec);
 
-    // 1. Float32 Non-Interleaved Stereo (Standar iOS AVAudioEngine & MTAudioTap)
     if (isFloat && bits == 32 && isNonInterleaved && abl->mNumberBuffers >= 2) {
         float *leftBuf = (float *)abl->mBuffers[0].mData;
         float *rightBuf = (float *)abl->mBuffers[1].mData;
         if (!leftBuf || !rightBuf) return;
         for (UInt32 i = 0; i < inNumberFrames; i++) {
             float l = leftBuf[i], r = rightBuf[i];
-            processStereoFrameDSP(&l, &r, enable8D, angularStep);
+            processStereoFrameDSP(&l, &r, mode, angularStep);
             leftBuf[i] = l; rightBuf[i] = r;
         }
         return;
     }
 
-    // 2. Float32 Interleaved Stereo
-    if (isFloat && bits == 32 && !isNonInterleaved && abl->mNumberBuffers >= 1 && ch == 2) {
+    if (isFloat && bits == 32 && !isNonInterleaved && abl->mNumberBuffers >= 1 && ch >= 2) {
         float *pcm = (float *)abl->mBuffers[0].mData;
         if (!pcm) return;
         for (UInt32 i = 0; i < inNumberFrames; i++) {
-            float l = pcm[i * 2], r = pcm[i * 2 + 1];
-            processStereoFrameDSP(&l, &r, enable8D, angularStep);
-            pcm[i * 2] = l; pcm[i * 2 + 1] = r;
+            float l = pcm[i * ch], r = pcm[i * ch + 1];
+            processStereoFrameDSP(&l, &r, mode, angularStep);
+            pcm[i * ch] = l; pcm[i * ch + 1] = r;
         }
         return;
     }
 
-    // 3. Int16 Non-Interleaved Stereo
     if (isSignedInt && bits == 16 && isNonInterleaved && abl->mNumberBuffers >= 2) {
         int16_t *lBuf = (int16_t *)abl->mBuffers[0].mData;
         int16_t *rBuf = (int16_t *)abl->mBuffers[1].mData;
@@ -363,28 +386,26 @@ static void processPCMBufferList(AudioBufferList *abl, const AudioStreamBasicDes
         for (UInt32 i = 0; i < inNumberFrames; i++) {
             float l = (float)lBuf[i] / 32768.0f;
             float r = (float)rBuf[i] / 32768.0f;
-            processStereoFrameDSP(&l, &r, enable8D, angularStep);
+            processStereoFrameDSP(&l, &r, mode, angularStep);
             lBuf[i] = (int16_t)(l * 32767.0f);
             rBuf[i] = (int16_t)(r * 32767.0f);
         }
         return;
     }
 
-    // 4. Int16 Interleaved Stereo
-    if (isSignedInt && bits == 16 && !isNonInterleaved && abl->mNumberBuffers >= 1 && ch == 2) {
+    if (isSignedInt && bits == 16 && !isNonInterleaved && abl->mNumberBuffers >= 1 && ch >= 2) {
         int16_t *pcm = (int16_t *)abl->mBuffers[0].mData;
         if (!pcm) return;
         for (UInt32 i = 0; i < inNumberFrames; i++) {
-            float l = (float)pcm[i * 2] / 32768.0f;
-            float r = (float)pcm[i * 2 + 1] / 32768.0f;
-            processStereoFrameDSP(&l, &r, enable8D, angularStep);
-            pcm[i * 2] = (int16_t)(l * 32767.0f);
-            pcm[i * 2 + 1] = (int16_t)(r * 32767.0f);
+            float l = (float)pcm[i * ch] / 32768.0f;
+            float r = (float)pcm[i * ch + 1] / 32768.0f;
+            processStereoFrameDSP(&l, &r, mode, angularStep);
+            pcm[i * ch] = (int16_t)(l * 32767.0f);
+            pcm[i * ch + 1] = (int16_t)(r * 32767.0f);
         }
         return;
     }
 
-    // 5. Int32 Non-Interleaved Stereo (Umum pada Lossless Hi-Res FLAC/ALAC)
     if (isSignedInt && bits == 32 && isNonInterleaved && abl->mNumberBuffers >= 2) {
         int32_t *lBuf = (int32_t *)abl->mBuffers[0].mData;
         int32_t *rBuf = (int32_t *)abl->mBuffers[1].mData;
@@ -392,28 +413,26 @@ static void processPCMBufferList(AudioBufferList *abl, const AudioStreamBasicDes
         for (UInt32 i = 0; i < inNumberFrames; i++) {
             float l = (float)lBuf[i] / 2147483648.0f;
             float r = (float)rBuf[i] / 2147483648.0f;
-            processStereoFrameDSP(&l, &r, enable8D, angularStep);
+            processStereoFrameDSP(&l, &r, mode, angularStep);
             lBuf[i] = (int32_t)(l * 2147483647.0f);
             rBuf[i] = (int32_t)(r * 2147483647.0f);
         }
         return;
     }
 
-    // 6. Int32 Interleaved Stereo (Umum pada libFLAC / SFBAudioEngine)
-    if (isSignedInt && bits == 32 && !isNonInterleaved && abl->mNumberBuffers >= 1 && ch == 2) {
+    if (isSignedInt && bits == 32 && !isNonInterleaved && abl->mNumberBuffers >= 1 && ch >= 2) {
         int32_t *pcm = (int32_t *)abl->mBuffers[0].mData;
         if (!pcm) return;
         for (UInt32 i = 0; i < inNumberFrames; i++) {
-            float l = (float)pcm[i * 2] / 2147483648.0f;
-            float r = (float)pcm[i * 2 + 1] / 2147483648.0f;
-            processStereoFrameDSP(&l, &r, enable8D, angularStep);
-            pcm[i * 2] = (int32_t)(l * 2147483647.0f);
-            pcm[i * 2 + 1] = (int32_t)(r * 2147483647.0f);
+            float l = (float)pcm[i * ch] / 2147483648.0f;
+            float r = (float)pcm[i * ch + 1] / 2147483648.0f;
+            processStereoFrameDSP(&l, &r, mode, angularStep);
+            pcm[i * ch] = (int32_t)(l * 2147483647.0f);
+            pcm[i * ch + 1] = (int32_t)(r * 2147483647.0f);
         }
         return;
     }
 
-    // 7. Int24 Interleaved Stereo (24-bit Lossless Hi-Res)
     if (isSignedInt && bits == 24 && !isNonInterleaved && abl->mNumberBuffers >= 1 && ch == 2) {
         uint8_t *bytes = (uint8_t *)abl->mBuffers[0].mData;
         if (!bytes) return;
@@ -422,7 +441,7 @@ static void processPCMBufferList(AudioBufferList *abl, const AudioStreamBasicDes
             int32_t rawR = (bytes[i * 6 + 3] | (bytes[i * 6 + 4] << 8) | ((int8_t)bytes[i * 6 + 5] << 16));
             float l = (float)rawL / 8388608.0f;
             float r = (float)rawR / 8388608.0f;
-            processStereoFrameDSP(&l, &r, enable8D, angularStep);
+            processStereoFrameDSP(&l, &r, mode, angularStep);
             int32_t outL = (int32_t)(l * 8388607.0f);
             int32_t outR = (int32_t)(r * 8388607.0f);
             bytes[i * 6]     = outL & 0xFF;
@@ -435,7 +454,6 @@ static void processPCMBufferList(AudioBufferList *abl, const AudioStreamBasicDes
         return;
     }
 
-    // 8. Mono Float32 Fallback
     if (isFloat && bits == 32 && abl->mNumberBuffers >= 1 && ch == 1) {
         float *mono = (float *)abl->mBuffers[0].mData;
         if (!mono) return;
@@ -446,7 +464,7 @@ static void processPCMBufferList(AudioBufferList *abl, const AudioStreamBasicDes
 }
 
 // =========================================================================
-// LAPIS 1: Custom AUAudioUnit untuk AVAudioEngine (Sing / Vocal Sep / DSP)
+// LAPIS 1: Custom AUAudioUnit untuk AVAudioEngine
 // =========================================================================
 @interface iBaalDSPAudioUnit : AUAudioUnit {
     AUAudioUnitBus *_inputBus;
@@ -583,9 +601,7 @@ static AVAudioNode *injectDSPIntoAudioEngine(AVAudioEngine *engine, AVAudioNodeB
         AVAudioNodeBus upstreamBus = inCP ? inCP.bus : 0;
 
         AVAudioUnitEffect *existingFX = objc_getAssociatedObject(engine, "iBaalDSPNode");
-        if (existingFX && upstream == existingFX) {
-            return nil; // Sudah terpasang tepat sebelum outputNode
-        }
+        if (existingFX && upstream == existingFX) return nil;
 
         if (!upstream) {
             AVAudioMixerNode *mixer = engine.mainMixerNode;
@@ -598,9 +614,7 @@ static AVAudioNode *injectDSPIntoAudioEngine(AVAudioEngine *engine, AVAudioNodeB
         }
 
         AVAudioFormat *fmt = [upstream outputFormatForBus:upstreamBus];
-        if (!fmt || fmt.sampleRate <= 0 || fmt.channelCount == 0) {
-            fmt = [outNode inputFormatForBus:0];
-        }
+        if (!fmt || fmt.sampleRate <= 0 || fmt.channelCount == 0) fmt = [outNode inputFormatForBus:0];
         if (!fmt || fmt.sampleRate <= 0 || fmt.channelCount == 0) return nil;
 
         AVAudioUnitEffect *fx = existingFX;
@@ -653,26 +667,34 @@ static void hook_enginePrepare(AVAudioEngine *self, SEL _cmd) {
 }
 
 // =========================================================================
-// LAPIS 2: MTAudioProcessingTap (AVPlayer / AVQueuePlayer / HLS / Progressive)
+// LAPIS 2: Unbreakable MTAudioProcessingTap untuk AVPlayer / Octave
 // =========================================================================
 typedef struct {
     AudioStreamBasicDescription asbd;
+    uint32_t magic;
 } iBaalTapContext;
+
+#define IBAAL_TAP_MAGIC 0x49423844U // 'IB8D'
 
 static void tap_InitCallback(MTAudioProcessingTapRef tap, void *clientInfo, void **tapStorageOut) {
     iBaalTapContext *ctx = (iBaalTapContext *)calloc(1, sizeof(iBaalTapContext));
+    if (ctx) ctx->magic = IBAAL_TAP_MAGIC;
     *tapStorageOut = ctx;
 }
 
 static void tap_FinalizeCallback(MTAudioProcessingTapRef tap) {
+    g_cntTapFinalize++;
     iBaalTapContext *ctx = (iBaalTapContext *)MTAudioProcessingTapGetStorage(tap);
     if (ctx) free(ctx);
 }
 
 static void tap_PrepareCallback(MTAudioProcessingTapRef tap, CMItemCount maxFrames, const AudioStreamBasicDescription *processingFormat) {
+    g_cntTapPrepare++;
     iBaalTapContext *ctx = (iBaalTapContext *)MTAudioProcessingTapGetStorage(tap);
     if (ctx && processingFormat) {
         ctx->asbd = *processingFormat;
+        g_lastTapCh = processingFormat->mChannelsPerFrame;
+        g_lastTapBits = processingFormat->mBitsPerChannel;
     }
 }
 
@@ -707,21 +729,13 @@ static void tap_ProcessCallback(MTAudioProcessingTapRef tap,
     processPCMBufferList(bufferListInOut, &asbd, (UInt32)(*numberFramesOut));
 }
 
-static void tryAttachTapToItemNow(AVPlayerItem *item) {
-    if (!item || ![item isKindOfClass:[AVPlayerItem class]]) return;
-    if ([objc_getAssociatedObject(item, "iBaalAudioTapInstalled") boolValue]) return;
+static BOOL isOurTapRef(MTAudioProcessingTapRef tap) {
+    if (!tap) return NO;
+    iBaalTapContext *ctx = (iBaalTapContext *)MTAudioProcessingTapGetStorage(tap);
+    return (ctx != NULL && ctx->magic == IBAAL_TAP_MAGIC);
+}
 
-    NSMutableArray<AVAssetTrack *> *audioTracks = [NSMutableArray array];
-    for (AVPlayerItemTrack *pTrack in item.tracks) {
-        if (pTrack.assetTrack && [pTrack.assetTrack.mediaType isEqualToString:AVMediaTypeAudio]) {
-            [audioTracks addObject:pTrack.assetTrack];
-        }
-    }
-    if (audioTracks.count == 0 && item.asset) {
-        [audioTracks addObjectsFromArray:[item.asset tracksWithMediaType:AVMediaTypeAudio]];
-    }
-    if (audioTracks.count == 0) return;
-
+static MTAudioProcessingTapRef createOurTap(void) {
     MTAudioProcessingTapCallbacks callbacks = {
         .version = kMTAudioProcessingTapCallbacksVersion_0,
         .clientInfo = NULL,
@@ -731,25 +745,149 @@ static void tryAttachTapToItemNow(AVPlayerItem *item) {
         .unprepare = tap_UnprepareCallback,
         .process = tap_ProcessCallback
     };
-
     MTAudioProcessingTapRef tap = NULL;
-    if (MTAudioProcessingTapCreate(kCFAllocatorDefault, &callbacks, kMTAudioProcessingTapCreationFlag_PreEffects, &tap) != noErr || !tap) {
+    if (MTAudioProcessingTapCreate(kCFAllocatorDefault, &callbacks, kMTAudioProcessingTapCreationFlag_PreEffects, &tap) != noErr) {
+        return NULL;
+    }
+    return tap;
+}
+
+static NSArray<AVAssetTrack *> *collectAudioTracksForItem(AVPlayerItem *item) {
+    NSMutableArray<AVAssetTrack *> *audioTracks = [NSMutableArray array];
+    NSMutableSet<NSNumber *> *seenIDs = [NSMutableSet set];
+
+    for (AVPlayerItemTrack *pTrack in item.tracks) {
+        AVAssetTrack *at = pTrack.assetTrack;
+        if (at && [at.mediaType isEqualToString:AVMediaTypeAudio]) {
+            NSNumber *tid = @(at.trackID);
+            if (![seenIDs containsObject:tid]) {
+                [seenIDs addObject:tid];
+                [audioTracks addObject:at];
+            }
+        }
+    }
+    if (audioTracks.count == 0 && item.asset) {
+        for (AVAssetTrack *at in [item.asset tracksWithMediaType:AVMediaTypeAudio]) {
+            NSNumber *tid = @(at.trackID);
+            if (![seenIDs containsObject:tid]) {
+                [seenIDs addObject:tid];
+                [audioTracks addObject:at];
+            }
+        }
+    }
+    return audioTracks;
+}
+
+static void recordAssetInfo(AVPlayerItem *item, NSUInteger trkCount) {
+    if (!item || !item.asset) return;
+    NSString *desc = @"AVAsset";
+    if ([item.asset isKindOfClass:[AVURLAsset class]]) {
+        NSURL *u = ((AVURLAsset *)item.asset).URL;
+        NSString *scheme = u.scheme ?: @"?";
+        NSString *ext = u.pathExtension.length > 0 ? u.pathExtension : @"noext";
+        desc = [NSString stringWithFormat:@"%@/.%@ (trk=%lu,st=%ld)", scheme, ext, (unsigned long)trkCount, (long)item.status];
+    } else {
+        desc = [NSString stringWithFormat:@"%@ (trk=%lu,st=%ld)", NSStringFromClass([item.asset class]), (unsigned long)trkCount, (long)item.status];
+    }
+    strncpy(g_lastAssetInfo, desc.UTF8String, sizeof(g_lastAssetInfo) - 1);
+    g_lastAssetInfo[sizeof(g_lastAssetInfo) - 1] = '\0';
+}
+
+static BOOL itemHasValidOurTap(AVPlayerItem *item, NSArray<AVAssetTrack *> *audioTracks) {
+    AVAudioMix *mix = item.audioMix;
+    if (!mix || mix.inputParameters.count == 0) return NO;
+
+    for (AVAssetTrack *at in audioTracks) {
+        BOOL covered = NO;
+        for (AVAudioMixInputParameters *param in mix.inputParameters) {
+            if (param.trackID == at.trackID && isOurTapRef(param.audioTapProcessor)) {
+                covered = YES;
+                break;
+            }
+        }
+        if (!covered) return NO;
+    }
+    return YES;
+}
+
+static BOOL g_inOurSetAudioMix = NO;
+static void (*orig_itemSetAudioMix)(id, SEL, AVAudioMix *);
+
+static void applyOurTapToItem(AVPlayerItem *item, AVAudioMix *baseMixOrNil, AVPlayer *ownerPlayer) {
+    if (!item || ![item isKindOfClass:[AVPlayerItem class]]) return;
+
+    NSArray<AVAssetTrack *> *audioTracks = collectAudioTracksForItem(item);
+    recordAssetInfo(item, audioTracks.count);
+
+    if (audioTracks.count == 0) {
+        // Minta asset memuat daftar tracks secara asinkron agar langsung terpasang sebelum play selesai buffering
+        if (item.asset && ![objc_getAssociatedObject(item, "iBaalAsyncRequested") boolValue]) {
+            objc_setAssociatedObject(item, "iBaalAsyncRequested", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            __weak AVPlayerItem *weakItem = item;
+            __weak AVPlayer *weakPlayer = ownerPlayer;
+            [item.asset loadValuesAsynchronouslyForKeys:@[@"tracks"] completionHandler:^{
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    AVPlayerItem *strongItem = weakItem;
+                    if (strongItem) {
+                        applyOurTapToItem(strongItem, nil, weakPlayer);
+                    }
+                });
+            }];
+        }
         return;
     }
 
-    NSMutableArray<AVAudioMixInputParameters *> *paramsList = [NSMutableArray array];
+    if (!baseMixOrNil && itemHasValidOurTap(item, audioTracks)) {
+        return; // Sudah terpasang utuh di semua audio track
+    }
+
+    MTAudioProcessingTapRef tap = createOurTap();
+    if (!tap) return;
+
+    NSMutableArray<AVAudioMixInputParameters *> *newParams = [NSMutableArray array];
+    NSMutableSet<NSNumber *> *coveredIDs = [NSMutableSet set];
+
+    // Pertahankan parameter volume/fade milik Octave jika ada, sambil menyuntikkan tap kita
+    if (baseMixOrNil && baseMixOrNil.inputParameters.count > 0) {
+        for (AVAudioMixInputParameters *origP in baseMixOrNil.inputParameters) {
+            AVMutableAudioMixInputParameters *mutP = [origP mutableCopy];
+            if (mutP) {
+                mutP.audioTapProcessor = tap;
+                [newParams addObject:mutP];
+                [coveredIDs addObject:@(mutP.trackID)];
+            }
+        }
+    }
+
     for (AVAssetTrack *track in audioTracks) {
-        AVMutableAudioMixInputParameters *inputParams = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
-        inputParams.audioTapProcessor = tap;
-        [paramsList addObject:inputParams];
+        if (![coveredIDs containsObject:@(track.trackID)]) {
+            AVMutableAudioMixInputParameters *inputParams = [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
+            inputParams.audioTapProcessor = tap;
+            [newParams addObject:inputParams];
+            [coveredIDs addObject:@(track.trackID)];
+        }
     }
     CFRelease(tap);
 
     AVMutableAudioMix *audioMix = [AVMutableAudioMix audioMix];
-    audioMix.inputParameters = paramsList;
-    item.audioMix = audioMix;
-    objc_setAssociatedObject(item, "iBaalAudioTapInstalled", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    g_cntAVPlayerItems++;
+    audioMix.inputParameters = newParams;
+
+    g_inOurSetAudioMix = YES;
+    if (orig_itemSetAudioMix) {
+        orig_itemSetAudioMix(item, @selector(setAudioMix:), audioMix);
+    } else {
+        item.audioMix = audioMix;
+    }
+    g_inOurSetAudioMix = NO;
+
+    if (![objc_getAssociatedObject(item, "iBaalCountedItem") boolValue]) {
+        objc_setAssociatedObject(item, "iBaalCountedItem", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        g_cntAVPlayerItems++;
+    }
+
+    // Catat frame saat tap dipasang untuk mendeteksi bila AVPlayer butuh micro-seek rebind
+    objc_setAssociatedObject(item, "iBaalFramesAtAttach", @(g_cntAVPlayerTapFrames), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(item, "iBaalAttachTime", @([[NSDate date] timeIntervalSince1970]), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 static NSHashTable *g_trackedPlayers = nil;
@@ -761,7 +899,7 @@ static void registerPlayerForTracking(AVPlayer *player) {
         [g_trackedPlayers addObject:player];
     }
     if (player.currentItem) {
-        tryAttachTapToItemNow(player.currentItem);
+        applyOurTapToItem(player.currentItem, nil, player);
     }
 }
 
@@ -769,42 +907,75 @@ static void (*orig_playerReplaceItem)(id, SEL, AVPlayerItem *);
 static void hook_playerReplaceItem(AVPlayer *self, SEL _cmd, AVPlayerItem *item) {
     orig_playerReplaceItem(self, _cmd, item);
     registerPlayerForTracking(self);
-    tryAttachTapToItemNow(item);
+    applyOurTapToItem(item, nil, self);
 }
 
 static void (*orig_playerPlay)(id, SEL);
 static void hook_playerPlay(AVPlayer *self, SEL _cmd) {
     registerPlayerForTracking(self);
     orig_playerPlay(self, _cmd);
-    if (self.currentItem) tryAttachTapToItemNow(self.currentItem);
+    if (self.currentItem) applyOurTapToItem(self.currentItem, nil, self);
 }
 
 static void (*orig_playerPlayImmediate)(id, SEL, float);
 static void hook_playerPlayImmediate(AVPlayer *self, SEL _cmd, float rate) {
     registerPlayerForTracking(self);
     orig_playerPlayImmediate(self, _cmd, rate);
-    if (self.currentItem) tryAttachTapToItemNow(self.currentItem);
+    if (self.currentItem) applyOurTapToItem(self.currentItem, nil, self);
 }
 
 static void (*orig_playerSetRate)(id, SEL, float);
 static void hook_playerSetRate(AVPlayer *self, SEL _cmd, float rate) {
     registerPlayerForTracking(self);
     orig_playerSetRate(self, _cmd, rate);
-    if (rate > 0.0f && self.currentItem) tryAttachTapToItemNow(self.currentItem);
+    if (rate > 0.0f && self.currentItem) applyOurTapToItem(self.currentItem, nil, self);
 }
 
 static void (*orig_queueInsertItem)(id, SEL, AVPlayerItem *, AVPlayerItem *);
 static void hook_queueInsertItem(AVQueuePlayer *self, SEL _cmd, AVPlayerItem *item, AVPlayerItem *afterItem) {
     orig_queueInsertItem(self, _cmd, item, afterItem);
     registerPlayerForTracking(self);
-    tryAttachTapToItemNow(item);
+    applyOurTapToItem(item, nil, self);
 }
 
-static void (*orig_itemSetAudioMix)(id, SEL, AVAudioMix *);
+static void (*orig_queueAdvance)(id, SEL);
+static void hook_queueAdvance(AVQueuePlayer *self, SEL _cmd) {
+    orig_queueAdvance(self, _cmd);
+    registerPlayerForTracking(self);
+    if (self.currentItem) applyOurTapToItem(self.currentItem, nil, self);
+}
+
 static void hook_itemSetAudioMix(AVPlayerItem *self, SEL _cmd, AVAudioMix *mix) {
-    if (!mix && [objc_getAssociatedObject(self, "iBaalAudioTapInstalled") boolValue]) {
+    if (g_inOurSetAudioMix) {
+        orig_itemSetAudioMix(self, _cmd, mix);
         return;
     }
+
+    // Jika aplikasi mencoba mengosongkan audioMix padahal tap kita sedang aktif, abaikan
+    if (!mix) {
+        NSArray<AVAssetTrack *> *tracks = collectAudioTracksForItem(self);
+        if (tracks.count > 0 && itemHasValidOurTap(self, tracks)) {
+            g_cntMixOverwrites++;
+            return;
+        }
+        orig_itemSetAudioMix(self, _cmd, nil);
+        return;
+    }
+
+    // Jika aplikasi memasang audioMix miliknya sendiri (volume/crossfade/ReplayGain), suntikkan tap kita ke dalamnya!
+    BOOL alreadyHasOurs = NO;
+    for (AVAudioMixInputParameters *p in mix.inputParameters) {
+        if (isOurTapRef(p.audioTapProcessor)) {
+            alreadyHasOurs = YES;
+            break;
+        }
+    }
+    if (!alreadyHasOurs) {
+        g_cntMixOverwrites++;
+        applyOurTapToItem(self, mix, nil);
+        return;
+    }
+
     orig_itemSetAudioMix(self, _cmd, mix);
 }
 
@@ -852,7 +1023,6 @@ static void hook_enqueueSampleBuffer(AVSampleBufferAudioRenderer *self, SEL _cmd
     orig_enqueueSampleBuffer(self, _cmd, sampleBuffer);
 }
 
-// Track AVAudioPlayer (diagnostik)
 static BOOL (*orig_avAudioPlayerPlay)(id, SEL);
 static BOOL hook_avAudioPlayerPlay(AVAudioPlayer *self, SEL _cmd) {
     g_cntAVAudioPlayerCalls++;
@@ -861,7 +1031,6 @@ static BOOL hook_avAudioPlayerPlay(AVAudioPlayer *self, SEL _cmd) {
 
 // =========================================================================
 // LAPIS 4: App-Only Safe Symbol Rebinding (AudioUnitSetProperty & AudioQueue)
-// Hanya menyentuh biner dalam bundle .app (NON-PAC / aman di ARM64e iOS 26/27)
 // =========================================================================
 typedef struct {
     AURenderCallback origProc;
@@ -1001,7 +1170,6 @@ static void rebind_app_only_image(struct rebinding_entry *rebindings,
     Dl_info info;
     if (dladdr(header, &info) == 0 || !info.dli_fname) return;
 
-    // HANYA proses biner & framework di dalam bundle .app (hindari seluruh library sistem Apple)
     if (strstr(info.dli_fname, ".app/") == NULL) return;
     if (strstr(info.dli_fname, "SpatialAudio8DEQ") != NULL) return;
 
@@ -1069,39 +1237,24 @@ static NSString *fourCCToString(uint32_t code) {
 }
 
 static NSString *buildDiagnosticReport(void) {
-    NSMutableArray *embeddedLibs = [NSMutableArray array];
-    uint32_t imgCount = _dyld_image_count();
-    for (uint32_t i = 0; i < imgCount; i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (name && strstr(name, ".app/Frameworks/") != NULL) {
-            NSString *full = [NSString stringWithUTF8String:name];
-            [embeddedLibs addObject:full.lastPathComponent];
-        }
-    }
-    NSString *libsStr = embeddedLibs.count > 0 ? [embeddedLibs componentsJoinedByString:@", "] : @"(tidak ada)";
     AVAudioSession *sess = [AVAudioSession sharedInstance];
-
     return [NSString stringWithFormat:
             @"Mode: %ld | FS: %.0f Hz | Bands: %d\n"
             @"Active Hit: %d\n"
-            @"• AVAudioEngine: starts=%llu, frames=%llu\n"
-            @"• AVPlayer Tap: items=%llu, frames=%llu\n"
-            @"• SampleBuffer: calls=%llu, frames=%llu, fmt=%@ (%u-bit)\n"
-            @"• AudioUnit CB: frames=%llu\n"
-            @"• AudioQueue: frames=%llu\n"
-            @"• AVAudioPlayer: calls=%llu\n"
-            @"• Session: %@ (SR=%.0f)\n"
-            @"• App Frameworks: %@",
+            @"• AVPlayer Tap: items=%llu, prep=%llu, fin=%llu\n"
+            @"• Tap Frames: %llu (%uch, %u-bit)\n"
+            @"• Mix Overwrites: %llu | Rebinds: %llu\n"
+            @"• Last Asset: %s\n"
+            @"• Engine: %llu/%llu | SBR: %llu (%@)\n"
+            @"• Session: %@ (SR=%.0f)",
             (long)g_audioMode, g_currentSampleRate, g_bandCount,
             g_activeEngineHit,
-            g_cntEngineStarts, g_cntEngineFrames,
-            g_cntAVPlayerItems, g_cntAVPlayerTapFrames,
-            g_cntSBRCalls, g_cntSBRFrames, fourCCToString(g_lastSBRFormatID), g_lastSBRBits,
-            g_cntAUCallbackFrames,
-            g_cntAQFrames,
-            g_cntAVAudioPlayerCalls,
-            sess.category ?: @"?", sess.sampleRate,
-            libsStr];
+            g_cntAVPlayerItems, g_cntTapPrepare, g_cntTapFinalize,
+            g_cntAVPlayerTapFrames, g_lastTapCh, g_lastTapBits,
+            g_cntMixOverwrites, g_cntMicroSeeks,
+            g_lastAssetInfo,
+            g_cntEngineStarts, g_cntEngineFrames, g_cntSBRCalls, fourCCToString(g_lastSBRFormatID),
+            sess.category ?: @"?", sess.sampleRate];
 }
 
 // =========================================================================
@@ -1171,21 +1324,36 @@ static NSString *buildDiagnosticReport(void) {
     }];
 }
 
+- (void)forceRebindAllActivePlayers {
+    for (AVPlayer *p in g_trackedPlayers) {
+        AVPlayerItem *item = p.currentItem;
+        if (!item) continue;
+        applyOurTapToItem(item, nil, p);
+        if (p.rate > 0.0f) {
+            CMTime now = item.currentTime;
+            if (CMTIME_IS_NUMERIC(now) && CMTimeGetSeconds(now) > 0.05) {
+                g_cntMicroSeeks++;
+                [p seekToTime:now toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+            }
+        }
+    }
+}
+
 - (void)handleThreeFingerTap:(UITapGestureRecognizer *)sender {
     if (sender.state != UIGestureRecognizerStateEnded) return;
     UIViewController *topVC = [self topViewController];
     if (!topVC) return;
 
     for (AVPlayer *p in g_trackedPlayers) {
-        if (p.currentItem) tryAttachTapToItemNow(p.currentItem);
+        if (p.currentItem) applyOurTapToItem(p.currentItem, nil, p);
     }
 
     NSString *engineStatus = @"Status: Menunggu Audio...";
-    if (g_activeEngineHit == 1) engineStatus = @"Engine: AVAudioEngine DSP AKTIF ✅";
-    else if (g_activeEngineHit == 2) engineStatus = @"Engine: AVPlayer Tap AKTIF ✅";
-    else if (g_activeEngineHit == 3) engineStatus = @"Engine: SampleBuffer PCM AKTIF ✅";
-    else if (g_activeEngineHit == 4) engineStatus = @"Engine: AudioUnit Callback AKTIF ✅";
-    else if (g_activeEngineHit == 5) engineStatus = @"Engine: AudioQueue PCM AKTIF ✅";
+    if (g_activeEngineHit == 1) engineStatus = [NSString stringWithFormat:@"Engine: AVAudioEngine AKTIF (%llu fr)", g_cntEngineFrames];
+    else if (g_activeEngineHit == 2) engineStatus = [NSString stringWithFormat:@"Engine: AVPlayer Tap AKTIF (%llu fr)", g_cntAVPlayerTapFrames];
+    else if (g_activeEngineHit == 3) engineStatus = [NSString stringWithFormat:@"Engine: SampleBuffer AKTIF (%llu fr)", g_cntSBRFrames];
+    else if (g_activeEngineHit == 4) engineStatus = @"Engine: AudioUnit Callback AKTIF";
+    else if (g_activeEngineHit == 5) engineStatus = @"Engine: AudioQueue PCM AKTIF";
 
     NSString *msg = [NSString stringWithFormat:@"Powered by iBaal Cert Store (ibaal.my.id)\n%@", engineStatus];
 
@@ -1193,16 +1361,25 @@ static NSString *buildDiagnosticReport(void) {
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"8D Surround + Bass (Default)" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        loadDefaultBuiltInBands(g_currentSampleRate);
-        g_audioMode = AudioEQPresetModeSpatial8D;
-        [self showToast:@"iBaal Cert Store • 8D Surround + Bass ON"];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Spatial Wide + Lossless Bass (Default)" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        loadDefaultLosslessBands(g_currentSampleRate);
+        g_audioMode = AudioEQPresetModeSpatialWide;
+        [self forceRebindAllActivePlayers];
+        [self showToast:@"iBaal Cert Store • Spatial Wide Lossless ON"];
     }]];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Bass Boost + Clarity (Stereo)" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        loadDefaultBuiltInBands(g_currentSampleRate);
+    [sheet addAction:[UIAlertAction actionWithTitle:@"8D Orbit Smooth + Clean Bass" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        loadDefaultLosslessBands(g_currentSampleRate);
+        g_audioMode = AudioEQPresetModeSpatial8D;
+        [self forceRebindAllActivePlayers];
+        [self showToast:@"iBaal Cert Store • 8D Orbit Smooth ON"];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Lossless Bass + Clarity (Stereo)" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        loadDefaultLosslessBands(g_currentSampleRate);
         g_audioMode = AudioEQPresetModeBassClarity;
-        [self showToast:@"iBaal Cert Store • Bass Boost + Clarity ON"];
+        [self forceRebindAllActivePlayers];
+        [self showToast:@"iBaal Cert Store • Lossless Bass + Clarity ON"];
     }]];
 
     NSString *luaPath = savedLuaPresetPath();
@@ -1210,6 +1387,7 @@ static NSString *buildDiagnosticReport(void) {
         NSString *activeTitle = [NSString stringWithFormat:@"Pakai Preset Tersimpan (%s)", g_customPresetName];
         [sheet addAction:[UIAlertAction actionWithTitle:activeTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
             if (parseAndApplyLuaFile(luaPath, g_currentSampleRate)) {
+                [self forceRebindAllActivePlayers];
                 [self showToast:[NSString stringWithFormat:@"Aktif: %s (%d band)", g_customPresetName, g_bandCount]];
             } else {
                 [self showToast:@"Gagal membaca preset.lua"];
@@ -1262,6 +1440,7 @@ static NSString *buildDiagnosticReport(void) {
     [fm copyItemAtURL:pickedURL toURL:[NSURL fileURLWithPath:destPath] error:nil];
 
     if (parseAndApplyLuaFile(destPath, g_currentSampleRate)) {
+        [self forceRebindAllActivePlayers];
         [self showToast:[NSString stringWithFormat:@"Imported: %s (%d band)", g_customPresetName, g_bandCount]];
     } else {
         [self showToast:@"Format preset.lua tidak valid!"];
@@ -1284,14 +1463,14 @@ static void attachThreeFingerGestureToWindow(UIWindow *window) {
 
 __attribute__((constructor))
 static void initSpatialAudio8DEQ(void) {
-    loadDefaultBuiltInBands(44100.0f);
+    loadDefaultLosslessBands(44100.0f);
 
     NSString *luaPath = savedLuaPresetPath();
     if ([[NSFileManager defaultManager] fileExistsAtPath:luaPath]) {
         parseAndApplyLuaFile(luaPath, 44100.0f);
     }
 
-    // 1. Hook AVAudioEngine (start & prepare)
+    // 1. Hook AVAudioEngine
     Class engineCls = [AVAudioEngine class];
     Method mEngStart = class_getInstanceMethod(engineCls, @selector(startAndReturnError:));
     if (mEngStart) {
@@ -1304,7 +1483,7 @@ static void initSpatialAudio8DEQ(void) {
         method_setImplementation(mEngPrep, (IMP)hook_enginePrepare);
     }
 
-    // 2. Hook AVPlayer, AVQueuePlayer & AVPlayerItem (100% ARC-safe, tanpa hook init)
+    // 2. Hook AVPlayer, AVQueuePlayer & AVPlayerItem
     Class playerCls = [AVPlayer class];
     Method mReplace = class_getInstanceMethod(playerCls, @selector(replaceCurrentItemWithPlayerItem:));
     if (mReplace) {
@@ -1333,6 +1512,11 @@ static void initSpatialAudio8DEQ(void) {
         orig_queueInsertItem = (void (*)(id, SEL, AVPlayerItem *, AVPlayerItem *))method_getImplementation(mInsert);
         method_setImplementation(mInsert, (IMP)hook_queueInsertItem);
     }
+    Method mAdvance = class_getInstanceMethod(queueCls, @selector(advanceToNextItem));
+    if (mAdvance) {
+        orig_queueAdvance = (void (*)(id, SEL))method_getImplementation(mAdvance);
+        method_setImplementation(mAdvance, (IMP)hook_queueAdvance);
+    }
 
     Class itemCls = [AVPlayerItem class];
     Method mSetMix = class_getInstanceMethod(itemCls, @selector(setAudioMix:));
@@ -1341,7 +1525,7 @@ static void initSpatialAudio8DEQ(void) {
         method_setImplementation(mSetMix, (IMP)hook_itemSetAudioMix);
     }
 
-    // 3. Hook AVSampleBufferAudioRenderer (Custom Lossless / FLAC / ALAC Renderer)
+    // 3. Hook AVSampleBufferAudioRenderer
     Class sbRendererCls = [AVSampleBufferAudioRenderer class];
     if (sbRendererCls) {
         Method mEnqueue = class_getInstanceMethod(sbRendererCls, @selector(enqueueSampleBuffer:));
@@ -1351,7 +1535,6 @@ static void initSpatialAudio8DEQ(void) {
         }
     }
 
-    // Track AVAudioPlayer
     Class avapCls = [AVAudioPlayer class];
     if (avapCls) {
         Method mAvapPlay = class_getInstanceMethod(avapCls, @selector(play));
@@ -1361,7 +1544,7 @@ static void initSpatialAudio8DEQ(void) {
         }
     }
 
-    // 4. App-Only Safe Rebinding untuk AudioUnitSetProperty & AudioQueueEnqueueBuffer
+    // 4. App-Only Safe Rebinding
     orig_AudioUnitSetProperty = (OSStatus (*)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void *, UInt32))dlsym(RTLD_DEFAULT, "AudioUnitSetProperty");
     orig_AudioQueueEnqueueBuffer = (OSStatus (*)(AudioQueueRef, AudioQueueBufferRef, UInt32, const AudioStreamPacketDescription *))dlsym(RTLD_DEFAULT, "AudioQueueEnqueueBuffer");
 
@@ -1377,12 +1560,43 @@ static void initSpatialAudio8DEQ(void) {
     };
     _dyld_register_func_for_add_image(on_dyld_image_added);
 
-    // Timer berkala tiap 1 detik untuk memastikan stream HLS yang baru siap tetap terpasang tap
+    // Tangkap event saat HLS / streaming item selesai buffering atau ganti kualitas
+    [[NSNotificationCenter defaultCenter] addObserverForName:AVPlayerItemNewAccessLogEntryNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification * _Nonnull note) {
+        AVPlayerItem *item = (AVPlayerItem *)note.object;
+        if ([item isKindOfClass:[AVPlayerItem class]]) {
+            applyOurTapToItem(item, nil, nil);
+        }
+    }];
+
+    // Watchdog 0.5 detik: jaga tap tetap nempel + auto micro-seek 1x jika tap telat nempel saat lagu sudah berjalan
     dispatch_async(dispatch_get_main_queue(), ^{
-        [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
+        [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer * _Nonnull timer) {
+            NSTimeInterval nowSec = [[NSDate date] timeIntervalSince1970];
             for (AVPlayer *p in g_trackedPlayers) {
-                if (p.currentItem) {
-                    tryAttachTapToItemNow(p.currentItem);
+                AVPlayerItem *item = p.currentItem;
+                if (!item) continue;
+
+                applyOurTapToItem(item, nil, p);
+
+                // Jika lagu sedang berputar tapi tap baru terpasang belakangan & frame macet > 1.2 detik, lakukan 1x micro-seek rebind
+                if (p.rate > 0.0f && ![objc_getAssociatedObject(item, "iBaalDidMicroSeek") boolValue]) {
+                    NSNumber *attachFrames = objc_getAssociatedObject(item, "iBaalFramesAtAttach");
+                    NSNumber *attachTime = objc_getAssociatedObject(item, "iBaalAttachTime");
+                    if (attachFrames && attachTime && (nowSec - attachTime.doubleValue) > 1.2) {
+                        if (g_cntAVPlayerTapFrames <= attachFrames.unsignedLongLongValue) {
+                            CMTime curT = item.currentTime;
+                            if (CMTIME_IS_NUMERIC(curT) && CMTimeGetSeconds(curT) > 0.15) {
+                                objc_setAssociatedObject(item, "iBaalDidMicroSeek", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                                g_cntMicroSeeks++;
+                                [p seekToTime:curT toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
+                            }
+                        } else {
+                            objc_setAssociatedObject(item, "iBaalDidMicroSeek", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        }
+                    }
                 }
             }
         }];
