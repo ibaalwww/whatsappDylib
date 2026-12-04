@@ -8,8 +8,10 @@ static void (*orig_setAnimationDuration)(id, SEL, NSTimeInterval);
 static NSTimeInterval (*orig_animationDuration)(id, SEL);
 static id (*orig_scrollInitWithFrame)(id, SEL, CGRect);
 static id (*orig_scrollInitWithCoder)(id, SEL, NSCoder *);
+static void (*orig_setDecelerationRate)(id, SEL, UIScrollViewDecelerationRate);
+static BOOL isCleaningCache = NO;
 
-// 1. Pangkas durasi animasi UIView standar agar navigasi & keyboard instan
+// 1. Pangkas durasi animasi UIView standar agar navigasi & keyboard instan (kursor ketik tetap normal)
 static void hook_setAnimationDuration(id self, SEL _cmd, NSTimeInterval duration) {
     if (duration > 0.05 && duration < 1.2) {
         duration = duration * 0.45;
@@ -22,11 +24,21 @@ static NSTimeInterval hook_animationDuration(id self, SEL _cmd) {
     return (d > 0.05 && d < 1.2) ? (d * 0.45) : d;
 }
 
-// 2. Hilangkan jeda sentuhan jari & atur inertia scroll super licin (0.999)
+// 2. Kunci inertia scroll di 0.999 agar tidak bisa di-reset balik oleh WhatsApp/IG/FB/Telegram
+static void hook_setDecelerationRate(id self, SEL _cmd, UIScrollViewDecelerationRate rate) {
+    if (orig_setDecelerationRate) {
+        orig_setDecelerationRate(self, _cmd, 0.999);
+    }
+}
+
 static void optimizeScrollView(UIScrollView *scrollView) {
     scrollView.delaysContentTouches = NO;
     scrollView.canCancelContentTouches = YES;
-    scrollView.decelerationRate = 0.999;
+    if (orig_setDecelerationRate) {
+        orig_setDecelerationRate(scrollView, @selector(setDecelerationRate:), 0.999);
+    } else {
+        scrollView.decelerationRate = 0.999;
+    }
 }
 
 static id hook_scrollInitWithFrame(id self, SEL _cmd, CGRect frame) {
@@ -49,37 +61,141 @@ static void deepMemoryRelief(void) {
     malloc_zone_pressure_relief(NULL, 0);
 }
 
-// 4. Bersihkan Library/Caches & tmp dengan aman jika > 250 MB
-static void cleanSafeLibraryCacheIfNeeded(void) {
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSString *cacheDir = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
-        NSString *tmpDir = NSTemporaryDirectory();
-        NSArray *targetDirs = @[cacheDir ?: @"", tmpDir ?: @""];
+// Helper: Cek apakah nama folder/file wajib dilindungi (login, database chat, keychain, preferences)
+static BOOL isProtectedItem(NSString *name) {
+    NSString *lower = name.lowercaseString;
+    if ([lower containsString:@"webkit"] ||
+        [lower containsString:@"snapshots"] ||
+        [lower containsString:@"preferences"] ||
+        [lower containsString:@"keychain"] ||
+        [lower containsString:@"cookies"] ||
+        [lower containsString:@"login"] ||
+        [lower containsString:@"session"] ||
+        [lower containsString:@"passport"] ||
+        [lower containsString:@"account"] ||
+        [lower containsString:@"auth"] ||
+        [lower containsString:@"draft"] ||
+        [lower hasSuffix:@".sqlite"] ||
+        [lower hasSuffix:@".sqlite-wal"] ||
+        [lower hasSuffix:@".sqlite-shm"] ||
+        [lower hasSuffix:@".db"] ||
+        [lower hasSuffix:@".realm"] ||
+        [lower hasSuffix:@".plist"]) {
+        return YES;
+    }
+    return NO;
+}
 
-        unsigned long long totalSize = 0;
-        for (NSString *dir in targetDirs) {
-            if (dir.length == 0) continue;
-            NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:dir];
-            NSString *file;
-            while ((file = [enumerator nextObject])) {
-                NSDictionary *attrs = [fm attributesOfItemAtPath:[dir stringByAppendingPathComponent:file] error:nil];
-                totalSize += [attrs fileSize];
-            }
+// Helper: Hapus file satu per satu secara rekursif agar file yang sedang terkunci tidak menggagalkan file lain
+static void purgeFilesRecursively(NSFileManager *fm, NSString *rootDir) {
+    if (rootDir.length == 0) return;
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:rootDir isDirectory:&isDir] || !isDir) return;
+
+    NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:rootDir];
+    NSMutableArray *allPaths = [NSMutableArray array];
+    NSString *relPath;
+    while ((relPath = [enumerator nextObject])) {
+        if (isProtectedItem(relPath)) {
+            [enumerator skipDescendants];
+            continue;
         }
+        [allPaths addObject:[rootDir stringByAppendingPathComponent:relPath]];
+    }
 
-        if (totalSize > 250ULL * 1024ULL * 1024ULL) {
-            for (NSString *dir in targetDirs) {
-                if (dir.length == 0) continue;
-                NSArray *contents = [fm contentsOfDirectoryAtPath:dir error:nil];
-                for (NSString *item in contents) {
-                    if ([item containsString:@"WebKit"] || [item containsString:@"Snapshots"]) {
-                        continue;
+    // Hapus dari jalur terdalam terlebih dahulu (file lalu folder kosong)
+    for (NSString *fullPath in [allPaths reverseObjectEnumerator]) {
+        [fm removeItemAtPath:fullPath error:nil];
+    }
+}
+
+static unsigned long long computeDirectorySize(NSFileManager *fm, NSString *dir) {
+    if (dir.length == 0) return 0;
+    unsigned long long total = 0;
+    NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:dir];
+    NSString *file;
+    while ((file = [enumerator nextObject])) {
+        if (isProtectedItem(file)) {
+            [enumerator skipDescendants];
+            continue;
+        }
+        NSDictionary *attrs = [fm attributesOfItemAtPath:[dir stringByAppendingPathComponent:file] error:nil];
+        if ([attrs[NSFileType] isEqualToString:NSFileTypeRegular]) {
+            total += [attrs fileSize];
+        }
+    }
+    return total;
+}
+
+// 4. Deep Safe Cache Cleaner (Ambang 80 MB + BackgroundTask Protection agar pasti tuntas)
+static void cleanSafeLibraryCacheIfNeeded(void) {
+    if (isCleaningCache) return;
+    isCleaningCache = YES;
+
+    UIApplication *app = [UIApplication sharedApplication];
+    __block UIBackgroundTaskIdentifier cleanTask = UIBackgroundTaskInvalid;
+    cleanTask = [app beginBackgroundTaskWithName:@"UltimateCacheClean" expirationHandler:^{
+        if (cleanTask != UIBackgroundTaskInvalid) {
+            [app endBackgroundTask:cleanTask];
+            cleanTask = UIBackgroundTaskInvalid;
+        }
+        isCleaningCache = NO;
+    }];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSString *homeDir = NSHomeDirectory();
+            NSString *cacheDir = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
+            NSString *tmpDir = NSTemporaryDirectory();
+            NSString *appSupportDir = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES) firstObject];
+
+            NSMutableArray *targetDirs = [NSMutableArray array];
+            if (cacheDir.length > 0) [targetDirs addObject:cacheDir];
+            if (tmpDir.length > 0) [targetDirs addObject:tmpDir];
+            if (homeDir.length > 0) {
+                [targetDirs addObject:[homeDir stringByAppendingPathComponent:@"Library/SplashBoard"]];
+                [targetDirs addObject:[homeDir stringByAppendingPathComponent:@"Library/Logs"]];
+            }
+
+            // Cek sub-folder cache spesifik di dalam Application Support (tanpa menyentuh database inti)
+            if (appSupportDir.length > 0) {
+                NSArray *appSupItems = [fm contentsOfDirectoryAtPath:appSupportDir error:nil];
+                for (NSString *sub in appSupItems) {
+                    NSString *lower = sub.lowercaseString;
+                    if ([lower containsString:@"cache"] ||
+                        [lower containsString:@"tmp"] ||
+                        [lower containsString:@"temp"] ||
+                        [lower containsString:@"log"] ||
+                        [lower containsString:@"crash"] ||
+                        [lower containsString:@"sticker"] ||
+                        [lower containsString:@"gif"] ||
+                        [lower containsString:@"thumb"]) {
+                        [targetDirs addObject:[appSupportDir stringByAppendingPathComponent:sub]];
                     }
-                    [fm removeItemAtPath:[dir stringByAppendingPathComponent:item] error:nil];
+                }
+            }
+
+            unsigned long long totalSize = 0;
+            for (NSString *dir in targetDirs) {
+                totalSize += computeDirectorySize(fm, dir);
+            }
+
+            // Jalankan pembersihan mendalam begitu sampah melewati 80 MB
+            if (totalSize > 80ULL * 1024ULL * 1024ULL) {
+                for (NSString *dir in targetDirs) {
+                    purgeFilesRecursively(fm, dir);
                 }
             }
         }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (cleanTask != UIBackgroundTaskInvalid) {
+                [app endBackgroundTask:cleanTask];
+                cleanTask = UIBackgroundTaskInvalid;
+            }
+            isCleaningCache = NO;
+        });
     });
 }
 
@@ -91,7 +207,6 @@ static void boostAllWindows(void) {
         if ([scene isKindOfClass:[UIWindowScene class]]) {
             UIWindowScene *windowScene = (UIWindowScene *)scene;
             for (UIWindow *window in windowScene.windows) {
-                window.layer.speed = 2.2f;
                 window.layer.shouldRasterize = NO;
             }
         }
@@ -112,10 +227,15 @@ static void initUltimateBoost(void) {
         method_setImplementation(mGetDur, (IMP)hook_animationDuration);
     }
 
-    // Hook UIScrollView touch delay & decelerationRate
+    // Hook UIScrollView touch delay & kunci decelerationRate 0.999
     Class svCls = [UIScrollView class];
     Method mSvFrame = class_getInstanceMethod(svCls, @selector(initWithFrame:));
     Method mSvCoder = class_getInstanceMethod(svCls, @selector(initWithCoder:));
+    Method mSvDecel = class_getInstanceMethod(svCls, @selector(setDecelerationRate:));
+    if (mSvDecel) {
+        orig_setDecelerationRate = (void (*)(id, SEL, UIScrollViewDecelerationRate))method_getImplementation(mSvDecel);
+        method_setImplementation(mSvDecel, (IMP)hook_setDecelerationRate);
+    }
     if (mSvFrame) {
         orig_scrollInitWithFrame = (id (*)(id, SEL, CGRect))method_getImplementation(mSvFrame);
         method_setImplementation(mSvFrame, (IMP)hook_scrollInitWithFrame);
@@ -143,6 +263,7 @@ static void initUltimateBoost(void) {
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification * _Nonnull note) {
         boostAllWindows();
+        cleanSafeLibraryCacheIfNeeded();
     }];
 
     [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
