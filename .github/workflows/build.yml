@@ -22,36 +22,20 @@ jobs:
           sudo apt-get install -y -qq clang llvm lld git
           git clone --depth 1 https://github.com/theos/sdks.git /tmp/theos-sdks
 
-      - name: Compile All Dylibs (ARM64 Mach-O)
+      - name: Auto-Compile All .m Files to .dylib
         run: |
           set -e
           SDK_PATH=$(find /tmp/theos-sdks -maxdepth 1 -name "iPhoneOS*.sdk" | sort -V | tail -n 1)
           echo "Using SDK: $SDK_PATH"
 
           COMMON_FLAGS="-target arm64-apple-ios14.0 -isysroot $SDK_PATH -fuse-ld=lld -dynamiclib -fobjc-arc -O2 -Wno-deprecated-declarations -Wl,-undefined,dynamic_lookup"
+          FRAMEWORKS="-framework Foundation -framework UIKit -framework QuartzCore -framework AVFoundation -framework AudioToolbox -framework UniformTypeIdentifiers -framework Metal -framework CoreGraphics"
 
-          SRC_BOOST=$(find . -maxdepth 4 -iname "IPhone11UltimateBoost.m" | head -n 1)
-          SRC_BG=$(find . -maxdepth 4 -iname "BackgroundProcessMix.m" | head -n 1)
-          SRC_TIKTOK=$(find . -maxdepth 4 -iname "TikTokLiteBoost.m" | head -n 1)
-          SRC_GAME=$(find . -maxdepth 4 -iname "GameRAMUnlocker.m" | head -n 1)
-
-          echo "Found files: $SRC_BOOST | $SRC_BG | $SRC_TIKTOK | $SRC_GAME"
-
-          [ -n "$SRC_BOOST" ] && clang $COMMON_FLAGS \
-            -framework Foundation -framework UIKit -framework QuartzCore \
-            "$SRC_BOOST" -o iPhone11UltimateBoost.dylib
-
-          [ -n "$SRC_BG" ] && clang $COMMON_FLAGS \
-            -framework Foundation -framework UIKit -framework AVFoundation \
-            "$SRC_BG" -o backgroundprocessibaalFix.dylib
-
-          [ -n "$SRC_TIKTOK" ] && clang $COMMON_FLAGS \
-            -framework Foundation -framework UIKit -framework QuartzCore \
-            "$SRC_TIKTOK" -o TikTokLiteBoost.dylib
-
-          [ -n "$SRC_GAME" ] && clang $COMMON_FLAGS \
-            -framework Foundation -framework UIKit \
-            "$SRC_GAME" -o GameRAMUnlocker.dylib
+          find . -maxdepth 4 -type f -name "*.m" | while read -r src; do
+            base=$(basename "$src" .m)
+            echo "Compiling $src -> ${base}.dylib"
+            clang $COMMON_FLAGS $FRAMEWORKS "$src" -o "${base}.dylib"
+          done
 
           file *.dylib
           ls -lh *.dylib
