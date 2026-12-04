@@ -1,4 +1,4 @@
-name: Build All iOS Dylibs
+name: Build All iOS Dylibs (Ubuntu)
 
 on:
   push:
@@ -10,22 +10,27 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Xcode & SDK
+      - name: Install Clang & iOS Cross-Compiler Toolchain
         run: |
-          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer || true
-          xcrun --sdk iphoneos --show-sdk-path
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang llvm lld git curl unzip tar xz-utils
+          mkdir -p /tmp/ios-sdk
+          curl -sL "https://github.com/xybp888/iOS-SDKs/releases/download/iOS-SDKs/iPhoneOS16.5.sdk.tar.xz" -o /tmp/sdk.tar.xz
+          tar -xf /tmp/sdk.tar.xz -C /tmp/ios-sdk
 
-      - name: Compile All Dylibs (ARM64)
+      - name: Compile All Dylibs (ARM64 Mach-O)
         run: |
           set -e
-          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          COMMON_FLAGS="-arch arm64 -isysroot $SDK_PATH -miphoneos-version-min=14.0 -dynamiclib -fobjc-arc -O2 -Wno-deprecated-declarations"
+          SDK_PATH=$(find /tmp/ios-sdk -maxdepth 2 -name "iPhoneOS*.sdk" | head -n 1)
+          echo "Using SDK: $SDK_PATH"
+
+          COMMON_FLAGS="-target arm64-apple-ios14.0 -isysroot $SDK_PATH -fuse-ld=lld -dynamiclib -fobjc-arc -O2 -Wno-deprecated-declarations -Wl,-undefined,dynamic_lookup"
 
           clang $COMMON_FLAGS \
             -framework Foundation -framework UIKit -framework QuartzCore \
@@ -43,6 +48,7 @@ jobs:
             -framework Foundation -framework UIKit \
             GameRAMUnlocker.m -o GameRAMUnlocker.dylib
 
+          file *.dylib
           ls -lh *.dylib
 
       - name: Upload Build Artifacts
