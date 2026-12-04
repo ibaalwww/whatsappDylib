@@ -7,6 +7,21 @@ static AVAudioPCMBuffer *silentBuffer = nil;
 static UIBackgroundTaskIdentifier bgTask = 0;
 static BOOL isInCall = NO;
 
+static BOOL isBatterySafeForKeepAlive(void) {
+    UIDevice *device = [UIDevice currentDevice];
+    if (!device.batteryMonitoringEnabled) {
+        device.batteryMonitoringEnabled = YES;
+    }
+    if ([NSProcessInfo processInfo].isLowPowerModeEnabled) {
+        return NO;
+    }
+    float level = device.batteryLevel;
+    if (level >= 0.0f && level <= 0.20f) {
+        return NO;
+    }
+    return YES;
+}
+
 static void stopSilentKeepAlive(void) {
     if (bgPlayer && bgPlayer.isPlaying) {
         [bgPlayer stop];
@@ -17,12 +32,14 @@ static void stopSilentKeepAlive(void) {
 }
 
 static void startSilentKeepAlive(void) {
-    if (isInCall) return;
+    if (isInCall || !isBatterySafeForKeepAlive()) {
+        stopSilentKeepAlive();
+        return;
+    }
 
     AVAudioSession *session = [AVAudioSession sharedInstance];
     NSError *error = nil;
 
-    // Gunakan Playback + MixWithOthers agar tidak mematikan musik/video lain dan tidak dibekukan iOS
     [session setCategory:AVAudioSessionCategoryPlayback
              withOptions:AVAudioSessionCategoryOptionMixWithOthers
                    error:&error];
@@ -33,12 +50,11 @@ static void startSilentKeepAlive(void) {
         bgPlayer = [[AVAudioPlayerNode alloc] init];
         [bgEngine attachNode:bgPlayer];
 
-        // Format audio paling ringan (8000 Hz Mono) agar konsumsi CPU & baterai mendekati 0%
         AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:8000.0 channels:1];
         [bgEngine connect:bgPlayer to:bgEngine.mainMixerNode format:format];
         bgEngine.mainMixerNode.outputVolume = 0.0001f;
 
-        AVAudioFrameCount frameCount = 8000 * 2; // Buffer 2 detik berulang
+        AVAudioFrameCount frameCount = 8000 * 5;
         silentBuffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:frameCount];
         silentBuffer.frameLength = frameCount;
         memset(silentBuffer.floatChannelData[0], 0, frameCount * sizeof(float));
@@ -60,6 +76,8 @@ static void renewBackgroundTask(void) {
         [app endBackgroundTask:bgTask];
         bgTask = UIBackgroundTaskInvalid;
     }
+    if (!isBatterySafeForKeepAlive()) return;
+
     bgTask = [app beginBackgroundTaskWithName:@"WAKeepAlive" expirationHandler:^{
         [app endBackgroundTask:bgTask];
         bgTask = UIBackgroundTaskInvalid;
@@ -69,6 +87,7 @@ static void renewBackgroundTask(void) {
 __attribute__((constructor))
 static void initBackgroundProcessFix(void) {
     bgTask = UIBackgroundTaskInvalid;
+    [UIDevice currentDevice].batteryMonitoringEnabled = YES;
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
 
     [nc addObserverForName:UIApplicationDidBecomeActiveNotification
@@ -76,7 +95,6 @@ static void initBackgroundProcessFix(void) {
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification * _Nonnull note) {
         isInCall = NO;
-        // Saat aplikasi di depan layar, matikan engine audio agar hemat daya 100%
         stopSilentKeepAlive();
     }];
 
@@ -88,7 +106,26 @@ static void initBackgroundProcessFix(void) {
         startSilentKeepAlive();
     }];
 
-    // Lepas sesi audio otomatis saat ada telepon masuk/keluar agar suara tidak bentrok
+    [nc addObserverForName:UIDeviceBatteryLevelDidChangeNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification * _Nonnull note) {
+        if (!isBatterySafeForKeepAlive()) {
+            stopSilentKeepAlive();
+        }
+    }];
+
+    [nc addObserverForName:NSProcessInfoPowerStateDidChangeNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification * _Nonnull note) {
+        if (!isBatterySafeForKeepAlive()) {
+            stopSilentKeepAlive();
+        } else if ([UIApplication sharedApplication].applicationState == UIApplicationStateBackground) {
+            startSilentKeepAlive();
+        }
+    }];
+
     [nc addObserverForName:AVAudioSessionInterruptionNotification
                     object:[AVAudioSession sharedInstance]
                      queue:[NSOperationQueue mainQueue]
@@ -105,7 +142,6 @@ static void initBackgroundProcessFix(void) {
         }
     }];
 
-    // Pulihkan otomatis jika media services di-reset oleh iOS
     [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification
                     object:nil
                      queue:[NSOperationQueue mainQueue]
