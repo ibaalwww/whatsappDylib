@@ -50,16 +50,24 @@ typedef struct {
     float x1[2], x2[2], y1[2], y2[2];
 } BiquadBand;
 
-static volatile AudioEQPresetMode g_audioMode = AudioEQPresetModeBassClarity;
+static volatile AudioEQPresetMode g_audioMode = AudioEQPresetModeSpatial8D; // Default langsung 8D + Bass agar terasa
 static float g_orbitPhase = 0.0f;
-static float g_orbitDurationSec = 6.5f;
+static float g_orbitDurationSec = 5.5f;
 static float g_preampLinear = 1.0f;
-static BOOL g_luaSpatial8D = NO;
+static BOOL g_luaSpatial8D = YES;
 static char g_customPresetName[64] = "Custom Lua";
 
 static BiquadBand g_bands[MAX_EQ_BANDS];
 static volatile int g_bandCount = 0;
 static float g_currentSampleRate = 44100.0f;
+
+// State low-pass filter untuk efek Head-Shadow Binaural 8D
+static float g_headShadowL = 0.0f;
+static float g_headShadowR = 0.0f;
+// Delay line kecil untuk reverb/ruang 8D (max 2048 sample)
+static float g_reverbBufL[2048];
+static float g_reverbBufR[2048];
+static int g_reverbIdx = 0;
 
 static void computeBiquadCoeff(BiquadBand *b, float fs) {
     if (fs <= 0.0f) fs = 44100.0f;
@@ -107,12 +115,12 @@ static void computeBiquadCoeff(BiquadBand *b, float fs) {
 
 static void loadDefaultBuiltInBands(float fs) {
     g_bandCount = 0;
-    g_preampLinear = 1.0f;
-    g_orbitDurationSec = 6.5f;
+    g_preampLinear = 0.92f;
+    g_orbitDurationSec = 5.5f;
 
     memset(g_bands, 0, sizeof(g_bands));
-    g_bands[0] = (BiquadBand){ .type = BandTypeLowShelf,  .freq = 85.0f,   .gain = 7.5f, .q = 0.71f };
-    g_bands[1] = (BiquadBand){ .type = BandTypeHighShelf, .freq = 9500.0f, .gain = 4.0f, .q = 0.71f };
+    g_bands[0] = (BiquadBand){ .type = BandTypeLowShelf,  .freq = 90.0f,   .gain = 8.5f, .q = 0.71f };
+    g_bands[1] = (BiquadBand){ .type = BandTypeHighShelf, .freq = 9000.0f, .gain = 4.5f, .q = 0.71f };
     computeBiquadCoeff(&g_bands[0], fs);
     computeBiquadCoeff(&g_bands[1], fs);
     g_bandCount = 2;
@@ -150,7 +158,7 @@ static BOOL parseAndApplyLuaFile(NSString *filePath, float fs) {
         spatial = [[[clean substringWithRange:[spatMatch rangeAtIndex:1]] lowercaseString] isEqualToString:@"true"];
     }
 
-    float orbit = 6.5f;
+    float orbit = 5.5f;
     NSRegularExpression *orbRegex = [NSRegularExpression regularExpressionWithPattern:@"orbit_speed\\s*=\\s*([0-9]*\\.?[0-9]+)" options:NSRegularExpressionCaseInsensitive error:nil];
     NSTextCheckingResult *orbMatch = [orbRegex firstMatchInString:clean options:0 range:NSMakeRange(0, clean.length)];
     if (orbMatch && orbMatch.numberOfRanges > 1) {
@@ -236,39 +244,60 @@ static inline float processAllBandsSample(int ch, float sample) {
 }
 
 static inline float softLimiter(float s) {
-    if (s > 0.98f) return 0.98f + 0.02f * tanhf((s - 0.98f) * 10.0f);
-    if (s < -0.98f) return -0.98f + 0.02f * tanhf((s + 0.98f) * 10.0f);
+    if (s > 0.96f) return 0.96f + 0.04f * tanhf((s - 0.96f) * 8.0f);
+    if (s < -0.96f) return -0.96f + 0.04f * tanhf((s + 0.96f) * 8.0f);
     return s;
 }
 
-static OSStatus (*orig_AudioUnitRender)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32, AudioBufferList *);
+// Proses Binaural 8D + EQ pada stereo float samples
+static inline void processStereoFrameDSP(float *lInOut, float *rInOut, BOOL enable8D, float angularStep) {
+    float l = processAllBandsSample(0, *lInOut);
+    float r = processAllBandsSample(1, *rInOut);
 
-static OSStatus hook_AudioUnitRender(AudioUnit inUnit,
-                                     AudioUnitRenderActionFlags *ioActionFlags,
-                                     const AudioTimeStamp *inTimeStamp,
-                                     UInt32 inOutputBusNumber,
-                                     UInt32 inNumberFrames,
-                                     AudioBufferList *ioData) {
-    if (!orig_AudioUnitRender) return -1;
-    OSStatus status = orig_AudioUnitRender(inUnit, ioActionFlags, inTimeStamp, inOutputBusNumber, inNumberFrames, ioData);
-    if (status != noErr || !ioData || g_audioMode == AudioEQPresetModeOff || inNumberFrames == 0 || g_bandCount <= 0) {
-        return status;
+    if (enable8D) {
+        g_orbitPhase += angularStep;
+        if (g_orbitPhase > 2.0f * (float)M_PI) g_orbitPhase -= 2.0f * (float)M_PI;
+
+        float pan = sinf(g_orbitPhase);   // -1.0 (kiri penuh) s/d +1.0 (kanan penuh)
+        float depth = cosf(g_orbitPhase); // +1.0 (depan) s/d -1.0 (belakang kepala)
+
+        // Kontras panning kuat + head-shadow low-pass pada telinga yang membelakangi suara
+        float gainL = 0.65f - 0.48f * pan;
+        float gainR = 0.65f + 0.48f * pan;
+
+        // Jika sumber di belakang (depth < 0), redam treble agar terasa berputar di belakang kepala
+        float rearMuffle = (depth < 0.0f) ? (0.35f * (-depth)) : 0.0f;
+        g_headShadowL += (1.0f - rearMuffle) * (l - g_headShadowL);
+        g_headShadowR += (1.0f - rearMuffle) * (r - g_headShadowR);
+
+        float shapedL = g_headShadowL * gainL;
+        float shapedR = g_headShadowR * gainR;
+
+        // Efek pantulan ruang (Hall Reverb mikro) agar terasa luas 3D
+        int readIdx = (g_reverbIdx + 1) & 2047;
+        float revL = g_reverbBufR[readIdx] * 0.22f;
+        float revR = g_reverbBufL[readIdx] * 0.22f;
+        g_reverbBufL[g_reverbIdx] = shapedL + revL * 0.35f;
+        g_reverbBufR[g_reverbIdx] = shapedR + revR * 0.35f;
+        g_reverbIdx = readIdx;
+
+        l = shapedL + revL;
+        r = shapedR + revR;
     }
 
-    AudioComponentDescription desc = {0};
-    AudioComponent comp = AudioComponentInstanceGetComponent(inUnit);
-    if (comp) {
-        AudioComponentGetDescription(comp, &desc);
-        if (desc.componentType != kAudioUnitType_Output) return status;
-    }
+    *lInOut = softLimiter(l);
+    *rInOut = softLimiter(r);
+}
+
+static void processAudioBufferList(AudioUnit inUnit, UInt32 inBusNumber, UInt32 inNumberFrames, AudioBufferList *ioData) {
+    if (!ioData || g_audioMode == AudioEQPresetModeOff || inNumberFrames == 0 || g_bandCount <= 0) return;
 
     AudioStreamBasicDescription asbd = {0};
     UInt32 asbdSize = sizeof(asbd);
-    if (AudioUnitGetProperty(inUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, inOutputBusNumber, &asbd, &asbdSize) != noErr) {
-        return status;
+    if (AudioUnitGetProperty(inUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, inBusNumber, &asbd, &asbdSize) != noErr) {
+        return;
     }
-
-    if (asbd.mFormatID != kAudioFormatLinearPCM) return status;
+    if (asbd.mFormatID != kAudioFormatLinearPCM) return;
 
     float fs = asbd.mSampleRate > 0 ? (float)asbd.mSampleRate : 44100.0f;
     if (fabsf(fs - g_currentSampleRate) > 1.0f) {
@@ -289,54 +318,119 @@ static OSStatus hook_AudioUnitRender(AudioUnit inUnit,
     if (isFloat && asbd.mBitsPerChannel == 32 && isNonInterleaved && ioData->mNumberBuffers >= 2) {
         float *leftBuf = (float *)ioData->mBuffers[0].mData;
         float *rightBuf = (float *)ioData->mBuffers[1].mData;
-        if (!leftBuf || !rightBuf) return status;
+        if (!leftBuf || !rightBuf) return;
 
         for (UInt32 i = 0; i < inNumberFrames; i++) {
-            float l = processAllBandsSample(0, leftBuf[i]);
-            float r = processAllBandsSample(1, rightBuf[i]);
+            float l = leftBuf[i];
+            float r = rightBuf[i];
+            processStereoFrameDSP(&l, &r, enable8D, angularStep);
+            leftBuf[i] = l;
+            rightBuf[i] = r;
+        }
+    } else if (isFloat && asbd.mBitsPerChannel == 32 && !isNonInterleaved && ioData->mNumberBuffers >= 1 && asbd.mChannelsPerFrame == 2) {
+        float *pcm = (float *)ioData->mBuffers[0].mData;
+        if (!pcm) return;
 
-            if (enable8D) {
-                g_orbitPhase += angularStep;
-                if (g_orbitPhase > 2.0f * (float)M_PI) g_orbitPhase -= 2.0f * (float)M_PI;
-                float pan = sinf(g_orbitPhase);
-                float gainL = 0.72f - 0.38f * pan;
-                float gainR = 0.72f + 0.38f * pan;
-                float cross = 0.14f * (l + r);
-                l = l * gainL + cross;
-                r = r * gainR + cross;
-            }
-
-            leftBuf[i] = softLimiter(l);
-            rightBuf[i] = softLimiter(r);
+        for (UInt32 i = 0; i < inNumberFrames; i++) {
+            float l = pcm[i * 2];
+            float r = pcm[i * 2 + 1];
+            processStereoFrameDSP(&l, &r, enable8D, angularStep);
+            pcm[i * 2] = l;
+            pcm[i * 2 + 1] = r;
         }
     } else if (isSignedInt && asbd.mBitsPerChannel == 16 && !isNonInterleaved && ioData->mNumberBuffers >= 1 && asbd.mChannelsPerFrame == 2) {
         int16_t *pcm = (int16_t *)ioData->mBuffers[0].mData;
-        if (!pcm) return status;
+        if (!pcm) return;
 
         for (UInt32 i = 0; i < inNumberFrames; i++) {
-            float l = processAllBandsSample(0, (float)pcm[i * 2] / 32768.0f);
-            float r = processAllBandsSample(1, (float)pcm[i * 2 + 1] / 32768.0f);
-
-            if (enable8D) {
-                g_orbitPhase += angularStep;
-                if (g_orbitPhase > 2.0f * (float)M_PI) g_orbitPhase -= 2.0f * (float)M_PI;
-                float pan = sinf(g_orbitPhase);
-                float gainL = 0.72f - 0.38f * pan;
-                float gainR = 0.72f + 0.38f * pan;
-                float cross = 0.14f * (l + r);
-                l = l * gainL + cross;
-                r = r * gainR + cross;
-            }
-
-            pcm[i * 2]     = (int16_t)(softLimiter(l) * 32767.0f);
-            pcm[i * 2 + 1] = (int16_t)(softLimiter(r) * 32767.0f);
+            float l = (float)pcm[i * 2] / 32768.0f;
+            float r = (float)pcm[i * 2 + 1] / 32768.0f;
+            processStereoFrameDSP(&l, &r, enable8D, angularStep);
+            pcm[i * 2]     = (int16_t)(l * 32767.0f);
+            pcm[i * 2 + 1] = (int16_t)(r * 32767.0f);
         }
     }
+}
 
+// 1. Wrapper untuk Render Callback (Menangkap AVPlayer / RemoteIO / AudioQueue di iOS 16–27)
+typedef struct {
+    AURenderCallback origProc;
+    void *origRefCon;
+    AudioUnit unit;
+} WrappedCallbackCtx;
+
+static OSStatus wrappedInputRenderCallback(void *inRefCon,
+                                           AudioUnitRenderActionFlags *ioActionFlags,
+                                           const AudioTimeStamp *inTimeStamp,
+                                           UInt32 inBusNumber,
+                                           UInt32 inNumberFrames,
+                                           AudioBufferList *ioData) {
+    WrappedCallbackCtx *ctx = (WrappedCallbackCtx *)inRefCon;
+    if (!ctx || !ctx->origProc) return -1;
+
+    OSStatus status = ctx->origProc(ctx->origRefCon, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, ioData);
+    if (status == noErr) {
+        processAudioBufferList(ctx->unit, inBusNumber, inNumberFrames, ioData);
+    }
     return status;
 }
 
-// Mach-O Symbol Rebinding dengan vm_protect (Aman untuk __DATA_CONST di iOS 16–27)
+static OSStatus (*orig_AudioUnitSetProperty)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void *, UInt32);
+static OSStatus hook_AudioUnitSetProperty(AudioUnit inUnit,
+                                          AudioUnitPropertyID inID,
+                                          AudioUnitScope inScope,
+                                          AudioUnitElement inElement,
+                                          const void *inData,
+                                          UInt32 inDataSize) {
+    if (inID == kAudioUnitProperty_SetRenderCallback && inData && inDataSize >= sizeof(AURenderCallbackStruct)) {
+        AudioComponentDescription desc = {0};
+        AudioComponent comp = AudioComponentInstanceGetComponent(inUnit);
+        if (comp) AudioComponentGetDescription(comp, &desc);
+
+        if (desc.componentType == kAudioUnitType_Output) {
+            const AURenderCallbackStruct *origStruct = (const AURenderCallbackStruct *)inData;
+            if (origStruct->inputProc && origStruct->inputProc != wrappedInputRenderCallback) {
+                WrappedCallbackCtx *ctx = (WrappedCallbackCtx *)calloc(1, sizeof(WrappedCallbackCtx));
+                if (ctx) {
+                    ctx->origProc = origStruct->inputProc;
+                    ctx->origRefCon = origStruct->inputProcRefCon;
+                    ctx->unit = inUnit;
+
+                    AURenderCallbackStruct newStruct;
+                    newStruct.inputProc = wrappedInputRenderCallback;
+                    newStruct.inputProcRefCon = ctx;
+                    return orig_AudioUnitSetProperty(inUnit, inID, inScope, inElement, &newStruct, sizeof(newStruct));
+                }
+            }
+        }
+    }
+    return orig_AudioUnitSetProperty(inUnit, inID, inScope, inElement, inData, inDataSize);
+}
+
+// 2. Fallback Hook untuk AudioUnitRender langsung
+static OSStatus (*orig_AudioUnitRender)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32, AudioBufferList *);
+static OSStatus hook_AudioUnitRender(AudioUnit inUnit,
+                                     AudioUnitRenderActionFlags *ioActionFlags,
+                                     const AudioTimeStamp *inTimeStamp,
+                                     UInt32 inOutputBusNumber,
+                                     UInt32 inNumberFrames,
+                                     AudioBufferList *ioData) {
+    if (!orig_AudioUnitRender) return -1;
+    OSStatus status = orig_AudioUnitRender(inUnit, ioActionFlags, inTimeStamp, inOutputBusNumber, inNumberFrames, ioData);
+    if (status == noErr) {
+        AudioComponentDescription desc = {0};
+        AudioComponent comp = AudioComponentInstanceGetComponent(inUnit);
+        if (comp) {
+            AudioComponentGetDescription(comp, &desc);
+            if (desc.componentType == kAudioUnitType_Output) {
+                processAudioBufferList(inUnit, inOutputBusNumber, inNumberFrames, ioData);
+            }
+        }
+    }
+    return status;
+}
+
+// Mach-O Symbol Rebinding dengan vm_protect
 struct rebinding_entry {
     const char *name;
     void *replacement;
@@ -388,7 +482,6 @@ static void rebind_symbols_for_image(struct rebinding_entry *rebindings,
     Dl_info info;
     if (dladdr(header, &info) == 0 || !info.dli_fname) return;
 
-    // Hanya hook biner aplikasi utama & framework audio agar tidak menyentuh library sistem lain
     if (strstr(info.dli_fname, "/usr/lib/") != NULL) return;
     if (strstr(info.dli_fname, "/System/Library/") != NULL &&
         strstr(info.dli_fname, "AudioToolbox") == NULL &&
@@ -439,9 +532,9 @@ static void rebind_symbols_for_image(struct rebinding_entry *rebindings,
     }
 }
 
-static struct rebinding_entry g_audioRebindings[1];
+static struct rebinding_entry g_audioRebindings[2];
 static void on_dyld_image_added(const struct mach_header *mh, intptr_t vmaddr_slide) {
-    rebind_symbols_for_image(g_audioRebindings, 1, mh, vmaddr_slide);
+    rebind_symbols_for_image(g_audioRebindings, 2, mh, vmaddr_slide);
 }
 
 // UI Menu & Document Picker untuk Import preset.lua
@@ -518,16 +611,16 @@ static void on_dyld_image_added(const struct mach_header *mh, intptr_t vmaddr_sl
                                                                    message:@"Powered by iBaal Cert Store (ibaal.my.id)\nPilih mode audio atau import preset.lua"
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Bass Boost + Clarity (Default)" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        loadDefaultBuiltInBands(g_currentSampleRate);
-        g_audioMode = AudioEQPresetModeBassClarity;
-        [self showToast:@"iBaal Cert Store • Bass Boost + Clarity ON"];
-    }]];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"8D Surround + Bass" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+    [sheet addAction:[UIAlertAction actionWithTitle:@"8D Surround + Bass (Default)" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
         loadDefaultBuiltInBands(g_currentSampleRate);
         g_audioMode = AudioEQPresetModeSpatial8D;
         [self showToast:@"iBaal Cert Store • 8D Surround + Bass ON"];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Bass Boost + Clarity (Stereo)" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        loadDefaultBuiltInBands(g_currentSampleRate);
+        g_audioMode = AudioEQPresetModeBassClarity;
+        [self showToast:@"iBaal Cert Store • Bass Boost + Clarity ON"];
     }]];
 
     NSString *luaPath = savedLuaPresetPath();
@@ -603,9 +696,15 @@ static void initSpatialAudio8DEQ(void) {
         parseAndApplyLuaFile(luaPath, 44100.0f);
     }
 
+    orig_AudioUnitSetProperty = (OSStatus (*)(AudioUnit, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void *, UInt32))dlsym(RTLD_DEFAULT, "AudioUnitSetProperty");
     orig_AudioUnitRender = (OSStatus (*)(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32, AudioBufferList *))dlsym(RTLD_DEFAULT, "AudioUnitRender");
 
     g_audioRebindings[0] = (struct rebinding_entry){
+        "AudioUnitSetProperty",
+        (void *)hook_AudioUnitSetProperty,
+        (void **)&orig_AudioUnitSetProperty
+    };
+    g_audioRebindings[1] = (struct rebinding_entry){
         "AudioUnitRender",
         (void *)hook_AudioUnitRender,
         (void **)&orig_AudioUnitRender
