@@ -10,35 +10,40 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-14
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      - name: Setup Xcode & SDK
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer || true
+          xcrun --sdk iphoneos --show-sdk-path
+
       - name: Compile All Dylibs (ARM64)
         run: |
+          set -e
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
-          
-          clang -arch arm64 -isysroot "$SDK_PATH" -miphoneos-version-min=14.0 \
-            -dynamiclib -fobjc-arc -O2 \
+          COMMON_FLAGS="-arch arm64 -isysroot $SDK_PATH -miphoneos-version-min=14.0 -dynamiclib -fobjc-arc -O2 -Wno-deprecated-declarations"
+
+          clang $COMMON_FLAGS \
             -framework Foundation -framework UIKit -framework QuartzCore \
             IPhone11UltimateBoost.m -o iPhone11UltimateBoost.dylib
 
-          clang -arch arm64 -isysroot "$SDK_PATH" -miphoneos-version-min=14.0 \
-            -dynamiclib -fobjc-arc -O2 \
+          clang $COMMON_FLAGS \
             -framework Foundation -framework UIKit -framework AVFoundation \
             BackgroundProcessMix.m -o backgroundprocessibaalFix.dylib
 
-          clang -arch arm64 -isysroot "$SDK_PATH" -miphoneos-version-min=14.0 \
-            -dynamiclib -fobjc-arc -O2 \
+          clang $COMMON_FLAGS \
             -framework Foundation -framework UIKit -framework QuartzCore \
             TikTokLiteBoost.m -o TikTokLiteBoost.dylib
 
-          clang -arch arm64 -isysroot "$SDK_PATH" -miphoneos-version-min=14.0 \
-            -dynamiclib -fobjc-arc -O2 \
+          clang $COMMON_FLAGS \
             -framework Foundation -framework UIKit \
             GameRAMUnlocker.m -o GameRAMUnlocker.dylib
+
+          ls -lh *.dylib
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
