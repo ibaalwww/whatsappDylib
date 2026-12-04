@@ -298,10 +298,9 @@ static inline void processStereoFrameDSP(float *lInOut, float *rInOut, AudioEQPr
     if (mode == AudioEQPresetModeSpatialWide) {
         float mid  = 0.5f * (l + r);
         float side = 0.5f * (l - r) * 1.42f;
-        g_xfeedL += 0.08f * (l - g_xfeedL);
-        g_xfeedR += 0.08f * (r - g_xfeedR);
-        l = (mid + side) * 1.12f + 0.06f * g_xfeedR;
-        r = (mid - side) * 1.12f + 0.06f * g_xfeedL;
+        // Symmetrical crossfeed (0.08 * opposite channel) so L/R balance stays 100% centered
+        l = (mid + side) * 1.12f + 0.08f * r;
+        r = (mid - side) * 1.12f + 0.08f * l;
     } else if (mode == AudioEQPresetModeSpatial8D || mode == AudioEQPresetMode8DPure ||
                (mode == AudioEQPresetModeCustomLua && g_luaSpatial8D)) {
         g_orbitPhase += angularStep;
@@ -312,17 +311,18 @@ static inline void processStereoFrameDSP(float *lInOut, float *rInOut, AudioEQPr
 
         float cpL = cosf(angle) * 1.4142135f;
         float cpR = sinf(angle) * 1.4142135f;
-        float gainL = 0.32f + 0.68f * cpL;
-        float gainR = 0.32f + 0.68f * cpR;
+        float gainL = 0.34f + 0.66f * cpL;
+        float gainR = 0.34f + 0.66f * cpR;
 
-        float rearMuffle = (depth < 0.0f) ? (0.26f * (-depth)) : 0.0f;
+        float rearMuffle = (depth < 0.0f) ? (0.24f * (-depth)) : 0.0f;
         g_headShadowL += (1.0f - rearMuffle) * (l - g_headShadowL);
         g_headShadowR += (1.0f - rearMuffle) * (r - g_headShadowR);
 
         float mid  = 0.5f * (g_headShadowL + g_headShadowR);
         float side = 0.5f * (g_headShadowL - g_headShadowR) * 1.22f;
-        l = ((mid + side) * gainL + 0.08f * g_headShadowR) * 1.15f;
-        r = ((mid - side) * gainR + 0.08f * g_headShadowL) * 1.15f;
+        // Symmetrical binaural crossfeed from opposite channel so L and R have equal energy
+        l = ((mid + side) * gainL + 0.10f * g_headShadowR) * 1.15f;
+        r = ((mid - side) * gainR + 0.10f * g_headShadowL) * 1.15f;
     }
 
     *lInOut = softLimiter(l);
@@ -1796,8 +1796,12 @@ static UIImage *loadBrandLogoImage(void) {
 
 static void attachThreeFingerHoldToWindow(UIWindow *window) {
     if (!window) return;
+    if ([objc_getAssociatedObject(window, "iBaalEQHoldAttached") boolValue]) return;
     for (UIGestureRecognizer *gr in window.gestureRecognizers) {
-        if ([gr.name isEqualToString:@"iBaalAudioEQHold"]) return;
+        if ([gr.name isEqualToString:@"iBaalAudioEQHold"]) {
+            objc_setAssociatedObject(window, "iBaalEQHoldAttached", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return;
+        }
     }
     UILongPressGestureRecognizer *hold = [[UILongPressGestureRecognizer alloc] initWithTarget:[iBaalAudioGestureHandler shared] action:@selector(handleThreeFingerHold:)];
     hold.numberOfTouchesRequired = 3;
@@ -1805,6 +1809,7 @@ static void attachThreeFingerHoldToWindow(UIWindow *window) {
     hold.cancelsTouchesInView = NO;
     hold.name = @"iBaalAudioEQHold";
     [window addGestureRecognizer:hold];
+    objc_setAssociatedObject(window, "iBaalEQHoldAttached", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 __attribute__((constructor))
