@@ -6,6 +6,7 @@ static AVAudioPlayerNode *bgPlayer = nil;
 static AVAudioPCMBuffer *silentBuffer = nil;
 static UIBackgroundTaskIdentifier bgTask = 0;
 static BOOL isInCall = NO;
+static dispatch_queue_t audioKeepAliveQueue = nil;
 
 static BOOL isBatterySafeForKeepAlive(void) {
     UIDevice *device = [UIDevice currentDevice];
@@ -23,51 +24,58 @@ static BOOL isBatterySafeForKeepAlive(void) {
 }
 
 static void stopSilentKeepAlive(void) {
-    if (bgPlayer && bgPlayer.isPlaying) {
-        [bgPlayer stop];
-    }
-    if (bgEngine && bgEngine.isRunning) {
-        [bgEngine stop];
-    }
+    if (!audioKeepAliveQueue) return;
+    dispatch_async(audioKeepAliveQueue, ^{
+        if (bgPlayer && bgPlayer.isPlaying) {
+            [bgPlayer stop];
+        }
+        if (bgEngine && bgEngine.isRunning) {
+            [bgEngine stop];
+        }
+    });
 }
 
 static void startSilentKeepAlive(void) {
-    if (isInCall || !isBatterySafeForKeepAlive()) {
-        stopSilentKeepAlive();
-        return;
-    }
+    if (!audioKeepAliveQueue) return;
+    dispatch_async(audioKeepAliveQueue, ^{
+        if (isInCall || !isBatterySafeForKeepAlive()) {
+            if (bgPlayer && bgPlayer.isPlaying) [bgPlayer stop];
+            if (bgEngine && bgEngine.isRunning) [bgEngine stop];
+            return;
+        }
 
-    AVAudioSession *session = [AVAudioSession sharedInstance];
-    NSError *error = nil;
+        AVAudioSession *session = [AVAudioSession sharedInstance];
+        NSError *error = nil;
 
-    [session setCategory:AVAudioSessionCategoryPlayback
-             withOptions:AVAudioSessionCategoryOptionMixWithOthers
-                   error:&error];
-    [session setActive:YES error:&error];
+        [session setCategory:AVAudioSessionCategoryPlayback
+                 withOptions:AVAudioSessionCategoryOptionMixWithOthers
+                       error:&error];
+        [session setActive:YES error:&error];
 
-    if (!bgEngine) {
-        bgEngine = [[AVAudioEngine alloc] init];
-        bgPlayer = [[AVAudioPlayerNode alloc] init];
-        [bgEngine attachNode:bgPlayer];
+        if (!bgEngine) {
+            bgEngine = [[AVAudioEngine alloc] init];
+            bgPlayer = [[AVAudioPlayerNode alloc] init];
+            [bgEngine attachNode:bgPlayer];
 
-        AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:8000.0 channels:1];
-        [bgEngine connect:bgPlayer to:bgEngine.mainMixerNode format:format];
-        bgEngine.mainMixerNode.outputVolume = 0.0001f;
+            AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:8000.0 channels:1];
+            [bgEngine connect:bgPlayer to:bgEngine.mainMixerNode format:format];
+            bgEngine.mainMixerNode.outputVolume = 0.0001f;
 
-        AVAudioFrameCount frameCount = 8000 * 5;
-        silentBuffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:frameCount];
-        silentBuffer.frameLength = frameCount;
-        memset(silentBuffer.floatChannelData[0], 0, frameCount * sizeof(float));
-    }
+            AVAudioFrameCount frameCount = 8000 * 5;
+            silentBuffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:frameCount];
+            silentBuffer.frameLength = frameCount;
+            memset(silentBuffer.floatChannelData[0], 0, frameCount * sizeof(float));
+        }
 
-    if (!bgEngine.isRunning) {
-        [bgEngine startAndReturnError:&error];
-    }
+        if (!bgEngine.isRunning) {
+            [bgEngine startAndReturnError:&error];
+        }
 
-    if (!bgPlayer.isPlaying && silentBuffer) {
-        [bgPlayer scheduleBuffer:silentBuffer atTime:nil options:AVAudioPlayerNodeBufferLoops completionHandler:nil];
-        [bgPlayer play];
-    }
+        if (!bgPlayer.isPlaying && silentBuffer) {
+            [bgPlayer scheduleBuffer:silentBuffer atTime:nil options:AVAudioPlayerNodeBufferLoops completionHandler:nil];
+            [bgPlayer play];
+        }
+    });
 }
 
 static void renewBackgroundTask(void) {
@@ -87,6 +95,7 @@ static void renewBackgroundTask(void) {
 __attribute__((constructor))
 static void initBackgroundProcessFix(void) {
     bgTask = UIBackgroundTaskInvalid;
+    audioKeepAliveQueue = dispatch_queue_create("com.ibaal.bgkeepalive", DISPATCH_QUEUE_SERIAL);
     [UIDevice currentDevice].batteryMonitoringEnabled = YES;
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
 
@@ -146,8 +155,10 @@ static void initBackgroundProcessFix(void) {
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification * _Nonnull note) {
-        bgEngine = nil;
-        bgPlayer = nil;
+        dispatch_async(audioKeepAliveQueue, ^{
+            bgEngine = nil;
+            bgPlayer = nil;
+        });
         if ([UIApplication sharedApplication].applicationState == UIApplicationStateBackground) {
             startSilentKeepAlive();
         }
