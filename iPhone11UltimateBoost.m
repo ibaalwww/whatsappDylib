@@ -68,10 +68,9 @@ static id hook_scrollInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
 }
 
 static void deepMemoryRelief(void) {
-    NSURLCache *sharedCache = [NSURLCache sharedURLCache];
-    [sharedCache setMemoryCapacity:0];
-    [sharedCache setMemoryCapacity:10 * 1024 * 1024];
-    malloc_zone_pressure_relief(NULL, 0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        malloc_zone_pressure_relief(NULL, 0);
+    });
 }
 
 static BOOL isProtectedItem(NSString *name) {
@@ -263,8 +262,8 @@ static void initUltimateBoost(void) {
     }
 
     NSURLCache *sharedCache = [NSURLCache sharedURLCache];
-    [sharedCache setMemoryCapacity:10 * 1024 * 1024];
-    [sharedCache setDiskCapacity:45 * 1024 * 1024];
+    [sharedCache setMemoryCapacity:12 * 1024 * 1024];
+    [sharedCache setDiskCapacity:50 * 1024 * 1024];
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
 
@@ -294,8 +293,6 @@ static void initUltimateBoost(void) {
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification * _Nonnull note) {
         pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
-        // Lepas heap RAM menganggur ke sistem iOS agar tidak kena Jetsam kill (reload sendiri)
-        malloc_zone_pressure_relief(NULL, 0);
         cleanSafeLibraryCacheIfNeeded();
     }];
 }
