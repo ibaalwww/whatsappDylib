@@ -10,6 +10,22 @@ static id (*orig_scrollInitWithFrame)(id, SEL, CGRect);
 static id (*orig_scrollInitWithCoder)(id, SEL, NSCoder *);
 static void (*orig_setDecelerationRate)(id, SEL, UIScrollViewDecelerationRate);
 static BOOL isCleaningCache = NO;
+static NSTimeInterval lastCacheCleanTimestamp = 0;
+
+static BOOL isBatteryHealthy(void) {
+    UIDevice *device = [UIDevice currentDevice];
+    if (!device.batteryMonitoringEnabled) {
+        device.batteryMonitoringEnabled = YES;
+    }
+    if ([NSProcessInfo processInfo].isLowPowerModeEnabled) {
+        return NO;
+    }
+    float level = device.batteryLevel;
+    if (level >= 0.0f && level <= 0.20f) {
+        return NO;
+    }
+    return YES;
+}
 
 static void hook_setAnimationDuration(id self, SEL _cmd, NSTimeInterval duration) {
     if (duration > 0.05 && duration < 1.2) {
@@ -54,7 +70,7 @@ static id hook_scrollInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
 static void deepMemoryRelief(void) {
     NSURLCache *sharedCache = [NSURLCache sharedURLCache];
     [sharedCache setMemoryCapacity:0];
-    [sharedCache setMemoryCapacity:12 * 1024 * 1024];
+    [sharedCache setMemoryCapacity:10 * 1024 * 1024];
     malloc_zone_pressure_relief(NULL, 0);
 }
 
@@ -122,8 +138,13 @@ static unsigned long long computeDirectorySize(NSFileManager *fm, NSString *dir)
 }
 
 static void cleanSafeLibraryCacheIfNeeded(void) {
-    if (isCleaningCache) return;
+    if (isCleaningCache || !isBatteryHealthy()) return;
+
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (now - lastCacheCleanTimestamp < 1800.0) return;
+
     isCleaningCache = YES;
+    lastCacheCleanTimestamp = now;
 
     UIApplication *app = [UIApplication sharedApplication];
     __block UIBackgroundTaskIdentifier cleanTask = UIBackgroundTaskInvalid;
@@ -135,7 +156,7 @@ static void cleanSafeLibraryCacheIfNeeded(void) {
         isCleaningCache = NO;
     }];
 
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
         @autoreleasepool {
             NSFileManager *fm = [NSFileManager defaultManager];
             NSString *homeDir = NSHomeDirectory();
@@ -191,7 +212,11 @@ static void cleanSafeLibraryCacheIfNeeded(void) {
 }
 
 static void boostAllWindows(void) {
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    if (isBatteryHealthy()) {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    } else {
+        pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
+    }
     [CATransaction setAnimationDuration:0.12];
 
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
@@ -206,7 +231,10 @@ static void boostAllWindows(void) {
 
 __attribute__((constructor))
 static void initUltimateBoost(void) {
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    [UIDevice currentDevice].batteryMonitoringEnabled = YES;
+    if (isBatteryHealthy()) {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
 
     Method mSetDur = class_getClassMethod([UIView class], @selector(setAnimationDuration:));
     Method mGetDur = class_getClassMethod([UIView class], @selector(animationDuration));
@@ -235,8 +263,8 @@ static void initUltimateBoost(void) {
     }
 
     NSURLCache *sharedCache = [NSURLCache sharedURLCache];
-    [sharedCache setMemoryCapacity:12 * 1024 * 1024];
-    [sharedCache setDiskCapacity:50 * 1024 * 1024];
+    [sharedCache setMemoryCapacity:10 * 1024 * 1024];
+    [sharedCache setDiskCapacity:45 * 1024 * 1024];
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
 
@@ -265,8 +293,9 @@ static void initUltimateBoost(void) {
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification * _Nonnull note) {
-        // Lepas prioritas core performa saat masuk background agar tidak mengganggu app lain
-        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+        pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+        // Lepas heap RAM menganggur ke sistem iOS agar tidak kena Jetsam kill (reload sendiri)
+        malloc_zone_pressure_relief(NULL, 0);
         cleanSafeLibraryCacheIfNeeded();
     }];
 }
