@@ -24,12 +24,12 @@ jobs:
 
       - name: Auto-Compile All .m Files to .dylib
         run: |
-          set -e
+          set -eo pipefail
           SDK_PATH=$(find /tmp/theos-sdks -maxdepth 1 -name "iPhoneOS*.sdk" | sort -V | tail -n 1)
           echo "Using SDK: $SDK_PATH"
 
           COMMON_FLAGS="-target arm64-apple-ios14.0 -isysroot $SDK_PATH -fuse-ld=lld -dynamiclib -fobjc-arc -O2 -Wno-deprecated-declarations -Wl,-undefined,dynamic_lookup"
-          FRAMEWORKS="-framework Foundation -framework UIKit -framework QuartzCore -framework AVFoundation -framework MediaToolbox -framework AudioToolbox -framework UniformTypeIdentifiers -framework Metal -framework CoreGraphics"
+          FRAMEWORKS="-framework Foundation -framework UIKit -framework QuartzCore -framework AVFoundation -framework MediaToolbox -framework AudioToolbox -framework CoreMedia -framework UniformTypeIdentifiers -framework Metal -framework CoreGraphics"
 
           find . -maxdepth 4 -type f -name "*.m" | while read -r src; do
             base=$(basename "$src" .m)
