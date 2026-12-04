@@ -60,7 +60,7 @@ typedef struct {
 static volatile AudioEQPresetMode g_audioMode = AudioEQPresetModeSpatialWide;
 static float g_orbitPhase = 0.0f;
 static float g_orbitDurationSec = 6.5f;
-static float g_preampLinear = 0.85f; // Seimbang agar volume tetap kencang & tidak pecah
+static float g_preampLinear = 0.85f;
 static BOOL g_luaSpatial8D = NO;
 static char g_customPresetName[64] = "Custom Lua";
 
@@ -89,7 +89,7 @@ static volatile uint32_t g_lastSBRBits = 0;
 static volatile uint64_t g_cntAUCallbackFrames = 0;
 static volatile uint64_t g_cntAQFrames = 0;
 static volatile uint64_t g_cntAVAudioPlayerCalls = 0;
-static volatile int g_activeEngineHit = 0; // 1=AVAudioEngine, 2=AVPlayerTap, 3=SampleBuffer, 4=AudioUnit, 5=AudioQueue
+static volatile int g_activeEngineHit = 0;
 static volatile uint32_t g_lastTapCh = 0;
 static volatile uint32_t g_lastTapBits = 0;
 static char g_lastAssetInfo[96] = "none";
@@ -304,16 +304,14 @@ static inline void processStereoFrameDSP(float *lInOut, float *rInOut, AudioEQPr
         r = (mid - side) * 1.12f + 0.06f * g_xfeedL;
     } else if (mode == AudioEQPresetModeSpatial8D || mode == AudioEQPresetMode8DPure ||
                (mode == AudioEQPresetModeCustomLua && g_luaSpatial8D)) {
-        // Constant-power panning (cos/sin * sqrt(2) * loudness boost) supaya volume 8D tetap kencang!
         g_orbitPhase += angularStep;
         if (g_orbitPhase > 2.0f * (float)M_PI) g_orbitPhase -= 2.0f * (float)M_PI;
 
-        float angle = 0.5f * (float)M_PI * (1.0f + sinf(g_orbitPhase)); // 0 .. pi/2
-        float depth = cosf(g_orbitPhase); // +1 (depan) -> -1 (belakang)
+        float angle = 0.5f * (float)M_PI * (1.0f + sinf(g_orbitPhase));
+        float depth = cosf(g_orbitPhase);
 
         float cpL = cosf(angle) * 1.4142135f;
         float cpR = sinf(angle) * 1.4142135f;
-        // Blend 68% constant-power orbit + 32% center anchor agar loudness tidak turun & nyaman di telinga
         float gainL = 0.32f + 0.68f * cpL;
         float gainR = 0.32f + 0.68f * cpR;
 
@@ -666,14 +664,14 @@ static void hook_enginePrepare(AVAudioEngine *self, SEL _cmd) {
 }
 
 // =========================================================================
-// LAPIS 2: Unbreakable MTAudioProcessingTap untuk AVPlayer / Octave
+// LAPIS 2: HLS-Safe MTAudioProcessingTap (Tanpa micro-seek yang mereset HLS)
 // =========================================================================
 typedef struct {
     AudioStreamBasicDescription asbd;
     uint32_t magic;
 } iBaalTapContext;
 
-#define IBAAL_TAP_MAGIC 0x49423844U // 'IB8D'
+#define IBAAL_TAP_MAGIC 0x49423844U
 
 static void tap_InitCallback(MTAudioProcessingTapRef tap, void *clientInfo, void **tapStorageOut) {
     iBaalTapContext *ctx = (iBaalTapContext *)calloc(1, sizeof(iBaalTapContext));
@@ -835,6 +833,18 @@ static void applyOurTapToItem(AVPlayerItem *item, AVAudioMix *baseMixOrNil, AVPl
         return;
     }
 
+    // Untuk stream HLS (ytv-hls / sc-hls), tunggu loadedTimeRanges terisi agar tap tidak langsung finalize saat handshake
+    BOOL isHLS = NO;
+    if ([item.asset isKindOfClass:[AVURLAsset class]]) {
+        NSString *sc = ((AVURLAsset *)item.asset).URL.scheme.lowercaseString;
+        if ([sc containsString:@"hls"] || [((AVURLAsset *)item.asset).URL.absoluteString containsString:@"hls"]) {
+            isHLS = YES;
+        }
+    }
+    if (isHLS && !baseMixOrNil && item.loadedTimeRanges.count == 0 && item.status != AVPlayerItemStatusReadyToPlay) {
+        return;
+    }
+
     if (!baseMixOrNil && itemHasValidOurTap(item, audioTracks)) {
         return;
     }
@@ -881,9 +891,6 @@ static void applyOurTapToItem(AVPlayerItem *item, AVAudioMix *baseMixOrNil, AVPl
         objc_setAssociatedObject(item, "iBaalCountedItem", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         g_cntAVPlayerItems++;
     }
-
-    objc_setAssociatedObject(item, "iBaalFramesAtAttach", @(g_cntAVPlayerTapFrames), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(item, "iBaalAttachTime", @([[NSDate date] timeIntervalSince1970]), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 static NSHashTable *g_trackedPlayers = nil;
@@ -974,7 +981,7 @@ static void hook_itemSetAudioMix(AVPlayerItem *self, SEL _cmd, AVAudioMix *mix) 
 }
 
 // =========================================================================
-// LAPIS 3: AVSampleBufferAudioRenderer (Custom Lossless / YouTube / etc.)
+// LAPIS 3: AVSampleBufferAudioRenderer
 // =========================================================================
 static void (*orig_enqueueSampleBuffer)(id, SEL, CMSampleBufferRef);
 static void hook_enqueueSampleBuffer(AVSampleBufferAudioRenderer *self, SEL _cmd, CMSampleBufferRef sampleBuffer) {
@@ -1024,7 +1031,7 @@ static BOOL hook_avAudioPlayerPlay(AVAudioPlayer *self, SEL _cmd) {
 }
 
 // =========================================================================
-// LAPIS 4: App-Only Safe Symbol Rebinding (AudioUnitSetProperty & AudioQueue)
+// LAPIS 4: App-Only Safe Symbol Rebinding
 // =========================================================================
 typedef struct {
     AURenderCallback origProc;
@@ -1252,11 +1259,365 @@ static NSString *buildDiagnosticReport(void) {
 }
 
 // =========================================================================
-// UI Menu & Document Picker (Tahan 3 Jari / 3-Finger Hold)
+// Compact Translucent Brand Card Menu (Tahan 3 Jari)
 // =========================================================================
+static UIImage *g_brandLogoImage = nil;
+
+static UIImage *loadBrandLogoImage(void) {
+    if (g_brandLogoImage) return g_brandLogoImage;
+
+    NSBundle *mainB = [NSBundle mainBundle];
+    NSArray<NSString *> *candidates = @[
+        @"ibaal_logo", @"ibaal-logo", @"iBaalLogo", @"brand_logo", @"logo_ibaal",
+        @"iBaalCertLogo", @"cert_logo", @"ibaal_cert"
+    ];
+    for (NSString *name in candidates) {
+        UIImage *img = [UIImage imageNamed:name];
+        if (!img && mainB) {
+            NSString *p = [mainB pathForResource:name ofType:@"png"];
+            if (!p) p = [mainB pathForResource:name ofType:@"jpg"];
+            if (!p) p = [mainB pathForResource:name ofType:@"jpeg"];
+            if (p) img = [UIImage imageWithContentsOfFile:p];
+        }
+        if (img) {
+            g_brandLogoImage = img;
+            return img;
+        }
+    }
+
+    // Fallback vektor bergaya emblem iBaal (lingkaran silver + merah + tipografi iBaal)
+    CGSize sz = CGSizeMake(88, 88);
+    UIGraphicsImageRenderer *ren = [[UIGraphicsImageRenderer alloc] initWithSize:sz];
+    g_brandLogoImage = [ren imageWithActions:^(UIGraphicsImageRendererContext * _Nonnull ctx) {
+        CGContextRef c = ctx.CGContext;
+        CGRect outer = CGRectInset(CGRectMake(0, 0, sz.width, sz.height), 3, 3);
+
+        CGContextSetFillColorWithColor(c, [[UIColor blackColor] colorWithAlphaComponent:0.78].CGColor);
+        CGContextFillEllipseInRect(c, outer);
+
+        CGContextSetStrokeColorWithColor(c, [UIColor colorWithWhite:0.88 alpha:0.95].CGColor);
+        CGContextSetLineWidth(c, 2.5);
+        CGContextStrokeEllipseInRect(c, outer);
+
+        CGRect inner = CGRectInset(outer, 5.5, 5.5);
+        CGContextSetStrokeColorWithColor(c, [UIColor colorWithRed:0.68 green:0.12 blue:0.16 alpha:0.95].CGColor);
+        CGContextSetLineWidth(c, 2.0);
+        CGContextStrokeEllipseInRect(c, inner);
+
+        NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+        ps.alignment = NSTextAlignmentCenter;
+        NSDictionary *titleAttr = @{
+            NSFontAttributeName: [UIFont systemFontOfSize:20 weight:UIFontWeightBlack],
+            NSForegroundColorAttributeName: [UIColor whiteColor],
+            NSParagraphStyleAttributeName: ps
+        };
+        [@"iBaal" drawInRect:CGRectMake(6, 26, sz.width - 12, 24) withAttributes:titleAttr];
+
+        NSDictionary *subAttr = @{
+            NSFontAttributeName: [UIFont systemFontOfSize:7 weight:UIFontWeightBold],
+            NSForegroundColorAttributeName: [UIColor colorWithWhite:0.82 alpha:0.95],
+            NSParagraphStyleAttributeName: ps
+        };
+        [@"CERT STORE" drawInRect:CGRectMake(8, 49, sz.width - 16, 12) withAttributes:subAttr];
+    }];
+    return g_brandLogoImage;
+}
+
 @interface iBaalAudioGestureHandler : NSObject <UIDocumentPickerDelegate>
 + (instancetype)shared;
 - (void)handleThreeFingerHold:(UILongPressGestureRecognizer *)sender;
+@end
+
+@interface iBaalCompactCardOverlay : UIView
+@property (nonatomic, strong) UIView *cardContainer;
+@property (nonatomic, copy) void (^onSelectMode)(AudioEQPresetMode mode);
+@property (nonatomic, copy) void (^onSelectSavedLua)(void);
+@property (nonatomic, copy) void (^onImportLua)(void);
+@property (nonatomic, copy) void (^onShowDiag)(void);
+- (void)dismissAnimated;
+@end
+
+@implementation iBaalCompactCardOverlay
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.28];
+        UITapGestureRecognizer *bgTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleBgTap:)];
+        [self addGestureRecognizer:bgTap];
+        [self buildCompactCard];
+    }
+    return self;
+}
+
+- (void)handleBgTap:(UITapGestureRecognizer *)tap {
+    CGPoint pt = [tap locationInView:self];
+    if (!CGRectContainsPoint(self.cardContainer.frame, pt)) {
+        [self dismissAnimated];
+    }
+}
+
+- (UIButton *)makeModeButtonWithTitle:(NSString *)title
+                             subtitle:(NSString *)subtitle
+                                 isOn:(BOOL)isOn
+                          destructive:(BOOL)destructive
+                                  tag:(NSInteger)tag {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    btn.tag = tag;
+    btn.translatesAutoresizingMaskIntoConstraints = NO;
+    btn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    btn.layer.cornerRadius = 11;
+    btn.layer.borderWidth = 1.0;
+
+    if (destructive) {
+        btn.backgroundColor = [[UIColor colorWithRed:0.65 green:0.12 blue:0.16 alpha:1.0] colorWithAlphaComponent:0.34];
+        btn.layer.borderColor = [[UIColor colorWithRed:0.95 green:0.32 blue:0.36 alpha:1.0] colorWithAlphaComponent:0.55].CGColor;
+    } else if (isOn) {
+        btn.backgroundColor = [[UIColor colorWithRed:0.72 green:0.14 blue:0.18 alpha:1.0] colorWithAlphaComponent:0.46];
+        btn.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.55].CGColor;
+    } else {
+        btn.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.11];
+        btn.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.20].CGColor;
+    }
+
+    NSString *full = subtitle.length > 0 ? [NSString stringWithFormat:@"%@\n%@", title, subtitle] : title;
+    NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] initWithString:full];
+    UIColor *mainColor = destructive ? [UIColor colorWithRed:1.0 green:0.45 blue:0.48 alpha:1.0] : [UIColor whiteColor];
+    [attr addAttributes:@{
+        NSFontAttributeName: [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold],
+        NSForegroundColorAttributeName: mainColor
+    } range:NSMakeRange(0, title.length)];
+
+    if (subtitle.length > 0) {
+        NSRange subRange = NSMakeRange(title.length + 1, subtitle.length);
+        [attr addAttributes:@{
+            NSFontAttributeName: [UIFont systemFontOfSize:10 weight:UIFontWeightMedium],
+            NSForegroundColorAttributeName: [UIColor colorWithWhite:0.85 alpha:0.88]
+        } range:subRange];
+    }
+
+    [btn setAttributedTitle:attr forState:UIControlStateNormal];
+    btn.titleLabel.numberOfLines = 2;
+    btn.titleEdgeInsets = UIEdgeInsetsMake(6, 12, 6, 10);
+    [btn addTarget:self action:@selector(handleButtonTap:) forControlEvents:UIControlEventTouchUpInside];
+    return btn;
+}
+
+- (void)handleButtonTap:(UIButton *)sender {
+    NSInteger t = sender.tag;
+    AudioEQPresetMode chosen = AudioEQPresetModeSpatialWide;
+    BOOL isMode = NO;
+    BOOL isLuaSaved = NO;
+    BOOL isImport = NO;
+    BOOL isDiag = NO;
+
+    switch (t) {
+        case 1: chosen = AudioEQPresetModeSpatialWide; isMode = YES; break;
+        case 2: chosen = AudioEQPresetMode8DPure; isMode = YES; break;
+        case 3: chosen = AudioEQPresetModeSpatial8D; isMode = YES; break;
+        case 4: chosen = AudioEQPresetModeBassClarity; isMode = YES; break;
+        case 5: isLuaSaved = YES; break;
+        case 6: isImport = YES; break;
+        case 7: isDiag = YES; break;
+        case 8: chosen = AudioEQPresetModeOff; isMode = YES; break;
+        default: [self dismissAnimated]; return;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    [UIView animateWithDuration:0.14 animations:^{
+        weakSelf.cardContainer.alpha = 0.0;
+        weakSelf.alpha = 0.0;
+    } completion:^(BOOL finished) {
+        [weakSelf removeFromSuperview];
+        if (isMode && weakSelf.onSelectMode) weakSelf.onSelectMode(chosen);
+        else if (isLuaSaved && weakSelf.onSelectSavedLua) weakSelf.onSelectSavedLua();
+        else if (isImport && weakSelf.onImportLua) weakSelf.onImportLua();
+        else if (isDiag && weakSelf.onShowDiag) weakSelf.onShowDiag();
+    }];
+}
+
+- (void)buildCompactCard {
+    CGFloat maxW = MIN(self.bounds.size.width - 36, 336.0);
+    UIView *card = [[UIView alloc] init];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.layer.cornerRadius = 22;
+    card.layer.masksToBounds = YES;
+    card.layer.borderWidth = 1.1;
+    card.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.28].CGColor;
+    self.cardContainer = card;
+
+    // Sedikit transparan ala frosted glass gelap agar background lagu tetap terlihat samar
+    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleDark];
+    UIVisualEffectView *blurView = [[UIVisualEffectView alloc] initWithEffect:blur];
+    blurView.translatesAutoresizingMaskIntoConstraints = NO;
+    blurView.alpha = 0.84;
+    [card addSubview:blurView];
+
+    UIView *tintLayer = [[UIView alloc] init];
+    tintLayer.translatesAutoresizingMaskIntoConstraints = NO;
+    tintLayer.backgroundColor = [[UIColor colorWithRed:0.12 green:0.13 blue:0.16 alpha:1.0] colorWithAlphaComponent:0.52];
+    [card addSubview:tintLayer];
+
+    UIImageView *logoView = [[UIImageView alloc] initWithImage:loadBrandLogoImage()];
+    logoView.translatesAutoresizingMaskIntoConstraints = NO;
+    logoView.contentMode = UIViewContentModeScaleAspectFit;
+    logoView.layer.cornerRadius = 24;
+    logoView.layer.masksToBounds = YES;
+    [card addSubview:logoView];
+
+    UILabel *brandTitle = [[UILabel alloc] init];
+    brandTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    brandTitle.text = @"iBaal Cert Store";
+    brandTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+    brandTitle.textColor = [UIColor whiteColor];
+    [card addSubview:brandTitle];
+
+    NSString *engLine = @"Menunggu audio...";
+    if (g_activeEngineHit == 1) engLine = [NSString stringWithFormat:@"Engine aktif • %llu frame", g_cntEngineFrames];
+    else if (g_activeEngineHit == 2) engLine = [NSString stringWithFormat:@"AVPlayer Tap aktif • %llu frame", g_cntAVPlayerTapFrames];
+    else if (g_activeEngineHit == 3) engLine = [NSString stringWithFormat:@"SampleBuffer aktif • %llu frame", g_cntSBRFrames];
+    else if (g_activeEngineHit == 4) engLine = @"AudioUnit CB aktif";
+    else if (g_activeEngineHit == 5) engLine = @"AudioQueue PCM aktif";
+
+    UILabel *subLabel = [[UILabel alloc] init];
+    subLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    subLabel.text = [NSString stringWithFormat:@"ibaal.my.id • %@", engLine];
+    subLabel.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium];
+    subLabel.textColor = [UIColor colorWithWhite:0.84 alpha:0.9];
+    subLabel.numberOfLines = 1;
+    [card addSubview:subLabel];
+
+    AudioEQPresetMode curMode = g_audioMode;
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 6;
+    stack.distribution = UIStackViewDistributionFillEqually;
+
+    [stack addArrangedSubview:[self makeModeButtonWithTitle:@"Spatial Wide + Lossless Bass"
+                                                  subtitle:@"Panggung lebar & sub-bass bersih"
+                                                      isOn:(curMode == AudioEQPresetModeSpatialWide)
+                                               destructive:NO
+                                                       tag:1]];
+
+    [stack addArrangedSubview:[self makeModeButtonWithTitle:@"8D Only (Loudness Boost)"
+                                                  subtitle:@"Putaran 8D tanpa EQ, volume kencang"
+                                                      isOn:(curMode == AudioEQPresetMode8DPure)
+                                               destructive:NO
+                                                       tag:2]];
+
+    [stack addArrangedSubview:[self makeModeButtonWithTitle:@"8D Orbit + Clean Lossless Bass"
+                                                  subtitle:@"Putaran 8D halus + EQ Lossless"
+                                                      isOn:(curMode == AudioEQPresetModeSpatial8D)
+                                               destructive:NO
+                                                       tag:3]];
+
+    [stack addArrangedSubview:[self makeModeButtonWithTitle:@"Lossless Bass + Clarity"
+                                                  subtitle:@"Stereo murni sub-bass & vokal jelas"
+                                                      isOn:(curMode == AudioEQPresetModeBassClarity)
+                                               destructive:NO
+                                                       tag:4]];
+
+    NSString *luaPath = savedLuaPresetPath();
+    if ([[NSFileManager defaultManager] fileExistsAtPath:luaPath]) {
+        NSString *luaSub = [NSString stringWithFormat:@"%s (%d band)", g_customPresetName, g_bandCount];
+        [stack addArrangedSubview:[self makeModeButtonWithTitle:@"Preset Lua Tersimpan"
+                                                      subtitle:luaSub
+                                                          isOn:(curMode == AudioEQPresetModeCustomLua)
+                                                   destructive:NO
+                                                           tag:5]];
+    }
+
+    UIStackView *bottomRow = [[UIStackView alloc] init];
+    bottomRow.translatesAutoresizingMaskIntoConstraints = NO;
+    bottomRow.axis = UILayoutConstraintAxisHorizontal;
+    bottomRow.spacing = 6;
+    bottomRow.distribution = UIStackViewDistributionFillEqually;
+
+    UIButton *importBtn = [self makeModeButtonWithTitle:@"Import .lua" subtitle:@"" isOn:NO destructive:NO tag:6];
+    importBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentCenter;
+    UIButton *diagBtn = [self makeModeButtonWithTitle:@"Diagnostik" subtitle:@"" isOn:NO destructive:NO tag:7];
+    diagBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentCenter;
+    [bottomRow addArrangedSubview:importBtn];
+    [bottomRow addArrangedSubview:diagBtn];
+    [stack addArrangedSubview:bottomRow];
+
+    UIButton *offBtn = [self makeModeButtonWithTitle:@"OFF (Audio Original)"
+                                            subtitle:@""
+                                                isOn:(curMode == AudioEQPresetModeOff)
+                                         destructive:YES
+                                                 tag:8];
+    offBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentCenter;
+    [stack addArrangedSubview:offBtn];
+
+    [card addSubview:stack];
+    [self addSubview:card];
+
+    for (UIView *v in stack.arrangedSubviews) {
+        if ([v isKindOfClass:[UIButton class]]) {
+            [v.heightAnchor constraintGreaterThanOrEqualToConstant:36].active = YES;
+        } else if (v == bottomRow) {
+            [v.heightAnchor constraintGreaterThanOrEqualToConstant:34].active = YES;
+        }
+    }
+
+    [NSLayoutConstraint activateConstraints:@[
+        [card.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [card.widthAnchor constraintEqualToConstant:maxW],
+
+        [blurView.topAnchor constraintEqualToAnchor:card.topAnchor],
+        [blurView.bottomAnchor constraintEqualToAnchor:card.bottomAnchor],
+        [blurView.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
+        [blurView.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
+
+        [tintLayer.topAnchor constraintEqualToAnchor:card.topAnchor],
+        [tintLayer.bottomAnchor constraintEqualToAnchor:card.bottomAnchor],
+        [tintLayer.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
+        [tintLayer.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
+
+        [logoView.topAnchor constraintEqualToAnchor:card.topAnchor constant:14],
+        [logoView.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
+        [logoView.widthAnchor constraintEqualToConstant:48],
+        [logoView.heightAnchor constraintEqualToConstant:48],
+
+        [brandTitle.topAnchor constraintEqualToAnchor:card.topAnchor constant:17],
+        [brandTitle.leadingAnchor constraintEqualToAnchor:logoView.trailingAnchor constant:10],
+        [brandTitle.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
+
+        [subLabel.topAnchor constraintEqualToAnchor:brandTitle.bottomAnchor constant:2],
+        [subLabel.leadingAnchor constraintEqualToAnchor:logoView.trailingAnchor constant:10],
+        [subLabel.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
+
+        [stack.topAnchor constraintEqualToAnchor:logoView.bottomAnchor constant:12],
+        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:12],
+        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-12],
+        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-12]
+    ]];
+
+    card.alpha = 0.0;
+    card.transform = CGAffineTransformMakeScale(0.94, 0.94);
+    self.alpha = 0.0;
+}
+
+- (void)presentAnimated {
+    [UIView animateWithDuration:0.18 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.4 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        self.alpha = 1.0;
+        self.cardContainer.alpha = 1.0;
+        self.cardContainer.transform = CGAffineTransformIdentity;
+    } completion:nil];
+}
+
+- (void)dismissAnimated {
+    __weak typeof(self) weakSelf = self;
+    [UIView animateWithDuration:0.15 animations:^{
+        weakSelf.alpha = 0.0;
+        weakSelf.cardContainer.alpha = 0.0;
+        weakSelf.cardContainer.transform = CGAffineTransformMakeScale(0.95, 0.95);
+    } completion:^(BOOL finished) {
+        [weakSelf removeFromSuperview];
+    }];
+}
 @end
 
 @implementation iBaalAudioGestureHandler
@@ -1267,15 +1628,19 @@ static NSString *buildDiagnosticReport(void) {
     return inst;
 }
 
-- (UIViewController *)topViewController {
-    UIWindow *keyWin = nil;
+- (UIWindow *)activeKeyWindow {
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if ([scene isKindOfClass:[UIWindowScene class]]) {
             for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                if (w.isKeyWindow) { keyWin = w; break; }
+                if (w.isKeyWindow) return w;
             }
         }
     }
+    return nil;
+}
+
+- (UIViewController *)topViewController {
+    UIWindow *keyWin = [self activeKeyWindow];
     UIViewController *vc = keyWin.rootViewController;
     while (vc.presentedViewController) {
         vc = vc.presentedViewController;
@@ -1284,32 +1649,27 @@ static NSString *buildDiagnosticReport(void) {
 }
 
 - (void)showToast:(NSString *)text {
-    UIWindow *keyWin = nil;
-    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if ([scene isKindOfClass:[UIWindowScene class]]) {
-            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                if (w.isKeyWindow) { keyWin = w; break; }
-            }
-        }
-    }
+    UIWindow *keyWin = [self activeKeyWindow];
     if (!keyWin) return;
 
-    UILabel *banner = [[UILabel alloc] initWithFrame:CGRectMake(20, 58, keyWin.bounds.size.width - 40, 40)];
-    banner.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.88];
+    UILabel *banner = [[UILabel alloc] initWithFrame:CGRectMake(24, 58, keyWin.bounds.size.width - 48, 38)];
+    banner.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.74];
     banner.textColor = [UIColor whiteColor];
-    banner.font = [UIFont boldSystemFontOfSize:13];
+    banner.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
     banner.textAlignment = NSTextAlignmentCenter;
     banner.layer.cornerRadius = 12;
+    banner.layer.borderWidth = 0.8;
+    banner.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.22].CGColor;
     banner.clipsToBounds = YES;
     banner.text = text;
     banner.alpha = 0.0;
     [keyWin addSubview:banner];
 
-    [UIView animateWithDuration:0.2 animations:^{
+    [UIView animateWithDuration:0.18 animations:^{
         banner.alpha = 1.0;
     } completion:^(BOOL finished) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [UIView animateWithDuration:0.25 animations:^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [UIView animateWithDuration:0.22 animations:^{
                 banner.alpha = 0.0;
             } completion:^(BOOL done) {
                 [banner removeFromSuperview];
@@ -1323,113 +1683,97 @@ static NSString *buildDiagnosticReport(void) {
         AVPlayerItem *item = p.currentItem;
         if (!item) continue;
         applyOurTapToItem(item, nil, p);
-        if (p.rate > 0.0f) {
-            CMTime now = item.currentTime;
-            if (CMTIME_IS_NUMERIC(now) && CMTimeGetSeconds(now) > 0.05) {
-                g_cntMicroSeeks++;
-                [p seekToTime:now toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
-            }
-        }
     }
+}
+
+- (void)openDiagnosticAlert {
+    UIViewController *topVC = [self topViewController];
+    if (!topVC) return;
+    NSString *report = buildDiagnosticReport();
+    UIAlertController *diag = [UIAlertController alertControllerWithTitle:@"Diagnostik Audio Engine"
+                                                                  message:report
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+    [diag addAction:[UIAlertAction actionWithTitle:@"Copy Log" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull a) {
+        [UIPasteboard generalPasteboard].string = report;
+        [self showToast:@"Log Diagnostik Disalin!"];
+    }]];
+    [diag addAction:[UIAlertAction actionWithTitle:@"Tutup" style:UIAlertActionStyleCancel handler:nil]];
+    [topVC presentViewController:diag animated:YES completion:nil];
+}
+
+- (void)openLuaPicker {
+    UIViewController *topVC = [self topViewController];
+    if (!topVC) return;
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeItem] asCopy:YES];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [topVC presentViewController:picker animated:YES completion:nil];
 }
 
 - (void)handleThreeFingerHold:(UILongPressGestureRecognizer *)sender {
     if (sender.state != UIGestureRecognizerStateBegan) return;
-    UIViewController *topVC = [self topViewController];
-    if (!topVC) return;
+    UIWindow *keyWin = [self activeKeyWindow];
+    if (!keyWin) return;
+
+    if ([keyWin viewWithTag:998877]) return;
 
     for (AVPlayer *p in g_trackedPlayers) {
         if (p.currentItem) applyOurTapToItem(p.currentItem, nil, p);
     }
 
-    NSString *engineStatus = @"Status: Menunggu Audio...";
-    if (g_activeEngineHit == 1) engineStatus = [NSString stringWithFormat:@"Engine: AVAudioEngine AKTIF (%llu fr)", g_cntEngineFrames];
-    else if (g_activeEngineHit == 2) engineStatus = [NSString stringWithFormat:@"Engine: AVPlayer Tap AKTIF (%llu fr)", g_cntAVPlayerTapFrames];
-    else if (g_activeEngineHit == 3) engineStatus = [NSString stringWithFormat:@"Engine: SampleBuffer AKTIF (%llu fr)", g_cntSBRFrames];
-    else if (g_activeEngineHit == 4) engineStatus = @"Engine: AudioUnit Callback AKTIF";
-    else if (g_activeEngineHit == 5) engineStatus = @"Engine: AudioQueue PCM AKTIF";
+    iBaalCompactCardOverlay *overlay = [[iBaalCompactCardOverlay alloc] initWithFrame:keyWin.bounds];
+    overlay.tag = 998877;
+    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
-    NSString *msg = [NSString stringWithFormat:@"Powered by iBaal Cert Store (ibaal.my.id)\n%@", engineStatus];
+    __weak typeof(self) weakSelf = self;
+    overlay.onSelectMode = ^(AudioEQPresetMode mode) {
+        if (mode == AudioEQPresetModeSpatialWide) {
+            loadDefaultLosslessBands(g_currentSampleRate);
+            g_audioMode = mode;
+            [weakSelf forceRebindAllActivePlayers];
+            [weakSelf showToast:@"iBaal Cert Store • Spatial Wide ON"];
+        } else if (mode == AudioEQPresetMode8DPure) {
+            g_orbitDurationSec = 6.5f;
+            resetDSPFilterStates();
+            g_audioMode = mode;
+            [weakSelf forceRebindAllActivePlayers];
+            [weakSelf showToast:@"iBaal Cert Store • 8D Only Loud ON"];
+        } else if (mode == AudioEQPresetModeSpatial8D) {
+            loadDefaultLosslessBands(g_currentSampleRate);
+            g_audioMode = mode;
+            [weakSelf forceRebindAllActivePlayers];
+            [weakSelf showToast:@"iBaal Cert Store • 8D Orbit + Bass ON"];
+        } else if (mode == AudioEQPresetModeBassClarity) {
+            loadDefaultLosslessBands(g_currentSampleRate);
+            g_audioMode = mode;
+            [weakSelf forceRebindAllActivePlayers];
+            [weakSelf showToast:@"iBaal Cert Store • Bass + Clarity ON"];
+        } else if (mode == AudioEQPresetModeOff) {
+            g_audioMode = mode;
+            [weakSelf showToast:@"iBaal Cert Store • Audio EQ: OFF"];
+        }
+    };
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"iBaal Cert Store • Spatial Audio & EQ"
-                                                                   message:msg
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    overlay.onSelectSavedLua = ^{
+        NSString *luaPath = savedLuaPresetPath();
+        if (parseAndApplyLuaFile(luaPath, g_currentSampleRate)) {
+            [weakSelf forceRebindAllActivePlayers];
+            [weakSelf showToast:[NSString stringWithFormat:@"Aktif: %s (%d band)", g_customPresetName, g_bandCount]];
+        } else {
+            [weakSelf showToast:@"Gagal membaca preset.lua"];
+        }
+    };
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Spatial Wide + Lossless Bass (Default)" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        loadDefaultLosslessBands(g_currentSampleRate);
-        g_audioMode = AudioEQPresetModeSpatialWide;
-        [self forceRebindAllActivePlayers];
-        [self showToast:@"iBaal Cert Store • Spatial Wide Lossless ON"];
-    }]];
+    overlay.onImportLua = ^{
+        [weakSelf openLuaPicker];
+    };
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"8D Only (Loudness Boost)" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        g_orbitDurationSec = 6.5f;
-        resetDSPFilterStates();
-        g_audioMode = AudioEQPresetMode8DPure;
-        [self forceRebindAllActivePlayers];
-        [self showToast:@"iBaal Cert Store • 8D Only Loud ON"];
-    }]];
+    overlay.onShowDiag = ^{
+        [weakSelf openDiagnosticAlert];
+    };
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"8D Orbit + Clean Lossless Bass" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        loadDefaultLosslessBands(g_currentSampleRate);
-        g_audioMode = AudioEQPresetModeSpatial8D;
-        [self forceRebindAllActivePlayers];
-        [self showToast:@"iBaal Cert Store • 8D Orbit + Bass ON"];
-    }]];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Lossless Bass + Clarity (Stereo)" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        loadDefaultLosslessBands(g_currentSampleRate);
-        g_audioMode = AudioEQPresetModeBassClarity;
-        [self forceRebindAllActivePlayers];
-        [self showToast:@"iBaal Cert Store • Lossless Bass + Clarity ON"];
-    }]];
-
-    NSString *luaPath = savedLuaPresetPath();
-    if ([[NSFileManager defaultManager] fileExistsAtPath:luaPath]) {
-        NSString *activeTitle = [NSString stringWithFormat:@"Pakai Preset Tersimpan (%s)", g_customPresetName];
-        [sheet addAction:[UIAlertAction actionWithTitle:activeTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-            if (parseAndApplyLuaFile(luaPath, g_currentSampleRate)) {
-                [self forceRebindAllActivePlayers];
-                [self showToast:[NSString stringWithFormat:@"Aktif: %s (%d band)", g_customPresetName, g_bandCount]];
-            } else {
-                [self showToast:@"Gagal membaca preset.lua"];
-            }
-        }]];
-    }
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Import File preset.lua..." style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeItem] asCopy:YES];
-        picker.delegate = self;
-        picker.allowsMultipleSelection = NO;
-        [topVC presentViewController:picker animated:YES completion:nil];
-    }]];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Cek Diagnostik Engine" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        NSString *report = buildDiagnosticReport();
-        UIAlertController *diag = [UIAlertController alertControllerWithTitle:@"Diagnostik Audio Engine"
-                                                                      message:report
-                                                               preferredStyle:UIAlertControllerStyleAlert];
-        [diag addAction:[UIAlertAction actionWithTitle:@"Copy Log" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull a) {
-            [UIPasteboard generalPasteboard].string = report;
-            [self showToast:@"Log Diagnostik Disalin!"];
-        }]];
-        [diag addAction:[UIAlertAction actionWithTitle:@"Tutup" style:UIAlertActionStyleCancel handler:nil]];
-        [topVC presentViewController:diag animated:YES completion:nil];
-    }]];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"OFF (Audio Original)" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
-        g_audioMode = AudioEQPresetModeOff;
-        [self showToast:@"iBaal Cert Store • Audio EQ: OFF"];
-    }]];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Batal" style:UIAlertActionStyleCancel handler:nil]];
-
-    if (sheet.popoverPresentationController) {
-        sheet.popoverPresentationController.sourceView = topVC.view;
-        sheet.popoverPresentationController.sourceRect = CGRectMake(topVC.view.bounds.size.width / 2, topVC.view.bounds.size.height / 2, 1, 1);
-    }
-
-    [topVC presentViewController:sheet animated:YES completion:nil];
+    [keyWin addSubview:overlay];
+    [overlay presentAnimated];
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
@@ -1572,31 +1916,13 @@ static void initSpatialAudio8DEQ(void) {
         }
     }];
 
+    // Watchdog aman tanpa micro-seek paksa pada stream HLS
     dispatch_async(dispatch_get_main_queue(), ^{
-        [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer * _Nonnull timer) {
-            NSTimeInterval nowSec = [[NSDate date] timeIntervalSince1970];
+        [NSTimer scheduledTimerWithTimeInterval:0.6 repeats:YES block:^(NSTimer * _Nonnull timer) {
             for (AVPlayer *p in g_trackedPlayers) {
                 AVPlayerItem *item = p.currentItem;
                 if (!item) continue;
-
                 applyOurTapToItem(item, nil, p);
-
-                if (p.rate > 0.0f && ![objc_getAssociatedObject(item, "iBaalDidMicroSeek") boolValue]) {
-                    NSNumber *attachFrames = objc_getAssociatedObject(item, "iBaalFramesAtAttach");
-                    NSNumber *attachTime = objc_getAssociatedObject(item, "iBaalAttachTime");
-                    if (attachFrames && attachTime && (nowSec - attachTime.doubleValue) > 1.2) {
-                        if (g_cntAVPlayerTapFrames <= attachFrames.unsignedLongLongValue) {
-                            CMTime curT = item.currentTime;
-                            if (CMTIME_IS_NUMERIC(curT) && CMTimeGetSeconds(curT) > 0.15) {
-                                objc_setAssociatedObject(item, "iBaalDidMicroSeek", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                                g_cntMicroSeeks++;
-                                [p seekToTime:curT toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
-                            }
-                        } else {
-                            objc_setAssociatedObject(item, "iBaalDidMicroSeek", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                        }
-                    }
-                }
             }
         }];
     });
