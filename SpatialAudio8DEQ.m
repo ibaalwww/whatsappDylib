@@ -299,7 +299,6 @@ static void tap_PrepareCallback(MTAudioProcessingTapRef tap, CMItemCount maxFram
 }
 
 static void tap_UnprepareCallback(MTAudioProcessingTapRef tap) {
-    // No-op
 }
 
 static void tap_ProcessCallback(MTAudioProcessingTapRef tap,
@@ -327,7 +326,6 @@ static void tap_ProcessCallback(MTAudioProcessingTapRef tap,
     float angularStep = (2.0f * (float)M_PI) / (fs * g_orbitDurationSec);
     UInt32 frames = (UInt32)(*numberFramesOut);
 
-    // Format standar MTAudioProcessingTap adalah Float32 Non-Interleaved Stereo
     if (bufferListInOut->mNumberBuffers >= 2) {
         float *leftBuf = (float *)bufferListInOut->mBuffers[0].mData;
         float *rightBuf = (float *)bufferListInOut->mBuffers[1].mData;
@@ -352,7 +350,6 @@ static void tap_ProcessCallback(MTAudioProcessingTapRef tap,
                 pcm[i * 2 + 1] = r;
             }
         } else if (buf->mNumberChannels == 1 && buf->mData) {
-            // Mono track dikonversi menjadi stereo efek EQ
             float *mono = (float *)buf->mData;
             for (UInt32 i = 0; i < frames; i++) {
                 float s = processAllBandsSample(0, mono[i]);
@@ -416,7 +413,7 @@ static void installAudioTapOnPlayerItem(AVPlayerItem *item) {
     }
 }
 
-// Swizzling AVPlayer & AVPlayerItem agar setiap lagu otomatis terpasang AudioTap
+// Swizzling AVPlayer & AVPlayerItem
 static void (*orig_playerReplaceItem)(id, SEL, AVPlayerItem *);
 static void hook_playerReplaceItem(AVPlayer *self, SEL _cmd, AVPlayerItem *item) {
     installAudioTapOnPlayerItem(item);
@@ -431,15 +428,14 @@ static void hook_playerPlay(AVPlayer *self, SEL _cmd) {
     orig_playerPlay(self, _cmd);
 }
 
-static instancetype (*orig_playerInitWithItem)(id, SEL, AVPlayerItem *);
-static instancetype hook_playerInitWithItem(id self, SEL _cmd, AVPlayerItem *item) {
+static id (*orig_playerInitWithItem)(id, SEL, AVPlayerItem *);
+static id hook_playerInitWithItem(id self, SEL _cmd, AVPlayerItem *item) {
     installAudioTapOnPlayerItem(item);
     return orig_playerInitWithItem(self, _cmd, item);
 }
 
 static void (*orig_itemSetAudioMix)(id, SEL, AVAudioMix *);
 static void hook_itemSetAudioMix(AVPlayerItem *self, SEL _cmd, AVAudioMix *mix) {
-    // Jika aplikasi menimpa audioMix dengan nil, pertahankan tap kita
     if (!mix && [objc_getAssociatedObject(self, "iBaalAudioTapInstalled") boolValue]) {
         return;
     }
@@ -622,7 +618,7 @@ static void initSpatialAudio8DEQ(void) {
 
     Method mInitItem = class_getInstanceMethod(playerCls, @selector(initWithPlayerItem:));
     if (mInitItem) {
-        orig_playerInitWithItem = (instancetype (*)(id, SEL, AVPlayerItem *))method_getImplementation(mInitItem);
+        orig_playerInitWithItem = (id (*)(id, SEL, AVPlayerItem *))method_getImplementation(mInitItem);
         method_setImplementation(mInitItem, (IMP)hook_playerInitWithItem);
     }
 
