@@ -3,6 +3,7 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
+#import <mach/mach.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
@@ -248,8 +249,9 @@ static OSStatus hook_AudioUnitRender(AudioUnit inUnit,
                                      UInt32 inOutputBusNumber,
                                      UInt32 inNumberFrames,
                                      AudioBufferList *ioData) {
-    OSStatus status = orig_AudioUnitRender ? orig_AudioUnitRender(inUnit, ioActionFlags, inTimeStamp, inOutputBusNumber, inNumberFrames, ioData) : -1;
-    if (status != noErr || !ioData || g_audioMode == AudioEQPresetModeOff || inNumberFrames == 0) {
+    if (!orig_AudioUnitRender) return -1;
+    OSStatus status = orig_AudioUnitRender(inUnit, ioActionFlags, inTimeStamp, inOutputBusNumber, inNumberFrames, ioData);
+    if (status != noErr || !ioData || g_audioMode == AudioEQPresetModeOff || inNumberFrames == 0 || g_bandCount <= 0) {
         return status;
     }
 
@@ -334,7 +336,7 @@ static OSStatus hook_AudioUnitRender(AudioUnit inUnit,
     return status;
 }
 
-// Mach-O Symbol Rebinding
+// Mach-O Symbol Rebinding dengan vm_protect (Aman untuk __DATA_CONST di iOS 16–27)
 struct rebinding_entry {
     const char *name;
     void *replacement;
@@ -361,10 +363,18 @@ static void perform_rebinding_with_section(struct rebinding_entry *rebindings,
 
         for (size_t j = 0; j < rebindings_nel; j++) {
             if (strcmp(&symbol_name[1], rebindings[j].name) == 0) {
-                if (rebindings[j].replaced != NULL && indirect_symbol_bindings[i] != rebindings[j].replacement) {
-                    *(rebindings[j].replaced) = indirect_symbol_bindings[i];
+                void **slot = &indirect_symbol_bindings[i];
+                if (*slot == rebindings[j].replacement) break;
+
+                vm_address_t page_start = (vm_address_t)slot & ~(vm_page_size - 1);
+                kern_return_t kr = vm_protect(mach_task_self(), page_start, vm_page_size, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                if (kr == KERN_SUCCESS) {
+                    if (rebindings[j].replaced != NULL && *(rebindings[j].replaced) == NULL) {
+                        *(rebindings[j].replaced) = *slot;
+                    }
+                    *slot = rebindings[j].replacement;
+                    vm_protect(mach_task_self(), page_start, vm_page_size, FALSE, VM_PROT_READ);
                 }
-                indirect_symbol_bindings[i] = rebindings[j].replacement;
                 break;
             }
         }
@@ -376,7 +386,16 @@ static void rebind_symbols_for_image(struct rebinding_entry *rebindings,
                                      const struct mach_header *header,
                                      intptr_t slide) {
     Dl_info info;
-    if (dladdr(header, &info) == 0) return;
+    if (dladdr(header, &info) == 0 || !info.dli_fname) return;
+
+    // Hanya hook biner aplikasi utama & framework audio agar tidak menyentuh library sistem lain
+    if (strstr(info.dli_fname, "/usr/lib/") != NULL) return;
+    if (strstr(info.dli_fname, "/System/Library/") != NULL &&
+        strstr(info.dli_fname, "AudioToolbox") == NULL &&
+        strstr(info.dli_fname, "AVFAudio") == NULL &&
+        strstr(info.dli_fname, "MediaToolbox") == NULL) {
+        return;
+    }
 
     segment_command_t *cur_seg_cmd;
     segment_command_t *linkedit_segment = NULL;
@@ -407,7 +426,8 @@ static void rebind_symbols_for_image(struct rebinding_entry *rebindings,
         cur_seg_cmd = (segment_command_t *)cur;
         if (cur_seg_cmd->cmd == LC_SEGMENT_ARCH_DEPENDENT) {
             if (strcmp(cur_seg_cmd->segname, SEG_DATA) != 0 &&
-                strcmp(cur_seg_cmd->segname, "__DATA_CONST") != 0) continue;
+                strcmp(cur_seg_cmd->segname, "__DATA_CONST") != 0 &&
+                strcmp(cur_seg_cmd->segname, "__AUTH_CONST") != 0) continue;
             for (uint32_t j = 0; j < cur_seg_cmd->nsects; j++) {
                 section_t *sect = (section_t *)(cur + sizeof(segment_command_t)) + j;
                 uint8_t type = sect->flags & SECTION_TYPE;
