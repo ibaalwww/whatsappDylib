@@ -1,4 +1,4 @@
-import <UIKit/UIKit.h>
+#import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <MediaToolbox/MediaToolbox.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -621,13 +621,14 @@ static AVAudioNode *injectDSPIntoAudioEngine(AVAudioEngine *engine, AVAudioNodeB
     }
 }
 
-static BOOL (*orig_engineStart)(id, SEL, NSError **);
-static BOOL hook_engineStart(AVAudioEngine *self, SEL _cmd, NSError **outError) {
+static BOOL (*orig_engineStart)(id, SEL, NSError * __autoreleasing *);
+static BOOL hook_engineStart(AVAudioEngine *self, SEL _cmd, NSError * __autoreleasing *outError) {
     g_cntEngineStarts++;
     AVAudioNodeBus upBus = 0;
     AVAudioNode *upstream = injectDSPIntoAudioEngine(self, &upBus);
-    NSError *localErr = nil;
-    BOOL ok = orig_engineStart(self, _cmd, outError ? outError : &localErr);
+    NSError * __autoreleasing localErr = nil;
+    NSError * __autoreleasing *errPtr = outError ? outError : &localErr;
+    BOOL ok = orig_engineStart(self, _cmd, errPtr);
     if (!ok && upstream) {
         @try {
             AVAudioUnitEffect *fx = objc_getAssociatedObject(self, "iBaalDSPNode");
@@ -638,7 +639,7 @@ static BOOL hook_engineStart(AVAudioEngine *self, SEL _cmd, NSError **outError) 
                 objc_setAssociatedObject(self, "iBaalDSPNode", nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 AVAudioFormat *fmt = [upstream outputFormatForBus:upBus];
                 [self connect:upstream to:self.outputNode fromBus:upBus toBus:0 format:fmt];
-                ok = orig_engineStart(self, _cmd, outError);
+                ok = orig_engineStart(self, _cmd, errPtr);
             }
         } @catch (NSException *ex) {}
     }
@@ -1294,7 +1295,7 @@ static void initSpatialAudio8DEQ(void) {
     Class engineCls = [AVAudioEngine class];
     Method mEngStart = class_getInstanceMethod(engineCls, @selector(startAndReturnError:));
     if (mEngStart) {
-        orig_engineStart = (BOOL (*)(id, SEL, NSError **))method_getImplementation(mEngStart);
+        orig_engineStart = (BOOL (*)(id, SEL, NSError * __autoreleasing *))method_getImplementation(mEngStart);
         method_setImplementation(mEngStart, (IMP)hook_engineStart);
     }
     Method mEngPrep = class_getInstanceMethod(engineCls, @selector(prepare));
