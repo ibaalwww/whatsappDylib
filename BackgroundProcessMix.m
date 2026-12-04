@@ -4,7 +4,7 @@
 static AVAudioEngine *bgEngine = nil;
 static AVAudioPlayerNode *bgPlayer = nil;
 static AVAudioPCMBuffer *silentBuffer = nil;
-static UIBackgroundTaskIdentifier bgTask = UIBackgroundTaskInvalid;
+static UIBackgroundTaskIdentifier bgTask = 0;
 static BOOL isInCall = NO;
 
 static void stopSilentKeepAlive(void) {
@@ -68,6 +68,7 @@ static void renewBackgroundTask(void) {
 
 __attribute__((constructor))
 static void initBackgroundProcessFix(void) {
+    bgTask = UIBackgroundTaskInvalid;
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
 
     [nc addObserverForName:UIApplicationDidBecomeActiveNotification
