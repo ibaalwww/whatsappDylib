@@ -30,21 +30,28 @@ jobs:
 
           COMMON_FLAGS="-target arm64-apple-ios14.0 -isysroot $SDK_PATH -fuse-ld=lld -dynamiclib -fobjc-arc -O2 -Wno-deprecated-declarations -Wl,-undefined,dynamic_lookup"
 
-          clang $COMMON_FLAGS \
-            -framework Foundation -framework UIKit -framework QuartzCore \
-            IPhone11UltimateBoost.m -o iPhone11UltimateBoost.dylib
+          SRC_BOOST=$(find . -maxdepth 4 -iname "IPhone11UltimateBoost.m" | head -n 1)
+          SRC_BG=$(find . -maxdepth 4 -iname "BackgroundProcessMix.m" | head -n 1)
+          SRC_TIKTOK=$(find . -maxdepth 4 -iname "TikTokLiteBoost.m" | head -n 1)
+          SRC_GAME=$(find . -maxdepth 4 -iname "GameRAMUnlocker.m" | head -n 1)
 
-          clang $COMMON_FLAGS \
+          echo "Found files: $SRC_BOOST | $SRC_BG | $SRC_TIKTOK | $SRC_GAME"
+
+          [ -n "$SRC_BOOST" ] && clang $COMMON_FLAGS \
+            -framework Foundation -framework UIKit -framework QuartzCore \
+            "$SRC_BOOST" -o iPhone11UltimateBoost.dylib
+
+          [ -n "$SRC_BG" ] && clang $COMMON_FLAGS \
             -framework Foundation -framework UIKit -framework AVFoundation \
-            BackgroundProcessMix.m -o backgroundprocessibaalFix.dylib
+            "$SRC_BG" -o backgroundprocessibaalFix.dylib
 
-          clang $COMMON_FLAGS \
+          [ -n "$SRC_TIKTOK" ] && clang $COMMON_FLAGS \
             -framework Foundation -framework UIKit -framework QuartzCore \
-            TikTokLiteBoost.m -o TikTokLiteBoost.dylib
+            "$SRC_TIKTOK" -o TikTokLiteBoost.dylib
 
-          clang $COMMON_FLAGS \
+          [ -n "$SRC_GAME" ] && clang $COMMON_FLAGS \
             -framework Foundation -framework UIKit \
-            GameRAMUnlocker.m -o GameRAMUnlocker.dylib
+            "$SRC_GAME" -o GameRAMUnlocker.dylib
 
           file *.dylib
           ls -lh *.dylib
@@ -62,9 +69,6 @@ jobs:
           tag_name: build-${{ github.run_number }}
           name: Build #${{ github.run_number }}
           files: |
-            iPhone11UltimateBoost.dylib
-            backgroundprocessibaalFix.dylib
-            TikTokLiteBoost.dylib
-            GameRAMUnlocker.dylib
+            *.dylib
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
