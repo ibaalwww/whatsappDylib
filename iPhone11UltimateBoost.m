@@ -11,7 +11,6 @@ static id (*orig_scrollInitWithCoder)(id, SEL, NSCoder *);
 static void (*orig_setDecelerationRate)(id, SEL, UIScrollViewDecelerationRate);
 static BOOL isCleaningCache = NO;
 
-// 1. Pangkas durasi animasi UIView standar agar navigasi & keyboard instan (kursor ketik tetap normal)
 static void hook_setAnimationDuration(id self, SEL _cmd, NSTimeInterval duration) {
     if (duration > 0.05 && duration < 1.2) {
         duration = duration * 0.45;
@@ -24,7 +23,6 @@ static NSTimeInterval hook_animationDuration(id self, SEL _cmd) {
     return (d > 0.05 && d < 1.2) ? (d * 0.45) : d;
 }
 
-// 2. Kunci inertia scroll di 0.999 agar tidak bisa di-reset balik oleh WhatsApp/IG/FB/Telegram
 static void hook_setDecelerationRate(id self, SEL _cmd, UIScrollViewDecelerationRate rate) {
     if (orig_setDecelerationRate) {
         orig_setDecelerationRate(self, _cmd, 0.999);
@@ -53,15 +51,13 @@ static id hook_scrollInitWithCoder(id self, SEL _cmd, NSCoder *coder) {
     return sv;
 }
 
-// 3. Kuras memori RAM menganggur ke sistem iOS agar tidak kena force-close di RAM 4GB
 static void deepMemoryRelief(void) {
     NSURLCache *sharedCache = [NSURLCache sharedURLCache];
     [sharedCache setMemoryCapacity:0];
-    [sharedCache setMemoryCapacity:6 * 1024 * 1024];
+    [sharedCache setMemoryCapacity:12 * 1024 * 1024];
     malloc_zone_pressure_relief(NULL, 0);
 }
 
-// Helper: Cek apakah nama folder/file wajib dilindungi (login, database chat, keychain, preferences)
 static BOOL isProtectedItem(NSString *name) {
     NSString *lower = name.lowercaseString;
     if ([lower containsString:@"webkit"] ||
@@ -86,7 +82,6 @@ static BOOL isProtectedItem(NSString *name) {
     return NO;
 }
 
-// Helper: Hapus file satu per satu secara rekursif agar file yang sedang terkunci tidak menggagalkan file lain
 static void purgeFilesRecursively(NSFileManager *fm, NSString *rootDir) {
     if (rootDir.length == 0) return;
     BOOL isDir = NO;
@@ -103,7 +98,6 @@ static void purgeFilesRecursively(NSFileManager *fm, NSString *rootDir) {
         [allPaths addObject:[rootDir stringByAppendingPathComponent:relPath]];
     }
 
-    // Hapus dari jalur terdalam terlebih dahulu (file lalu folder kosong)
     for (NSString *fullPath in [allPaths reverseObjectEnumerator]) {
         [fm removeItemAtPath:fullPath error:nil];
     }
@@ -127,7 +121,6 @@ static unsigned long long computeDirectorySize(NSFileManager *fm, NSString *dir)
     return total;
 }
 
-// 4. Deep Safe Cache Cleaner (Ambang 80 MB + BackgroundTask Protection agar pasti tuntas)
 static void cleanSafeLibraryCacheIfNeeded(void) {
     if (isCleaningCache) return;
     isCleaningCache = YES;
@@ -158,7 +151,6 @@ static void cleanSafeLibraryCacheIfNeeded(void) {
                 [targetDirs addObject:[homeDir stringByAppendingPathComponent:@"Library/Logs"]];
             }
 
-            // Cek sub-folder cache spesifik di dalam Application Support (tanpa menyentuh database inti)
             if (appSupportDir.length > 0) {
                 NSArray *appSupItems = [fm contentsOfDirectoryAtPath:appSupportDir error:nil];
                 for (NSString *sub in appSupItems) {
@@ -181,8 +173,7 @@ static void cleanSafeLibraryCacheIfNeeded(void) {
                 totalSize += computeDirectorySize(fm, dir);
             }
 
-            // Jalankan pembersihan mendalam begitu sampah melewati 80 MB
-            if (totalSize > 80ULL * 1024ULL * 1024ULL) {
+            if (totalSize > 350ULL * 1024ULL * 1024ULL) {
                 for (NSString *dir in targetDirs) {
                     purgeFilesRecursively(fm, dir);
                 }
@@ -217,7 +208,6 @@ __attribute__((constructor))
 static void initUltimateBoost(void) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 
-    // Hook UIView animation duration
     Method mSetDur = class_getClassMethod([UIView class], @selector(setAnimationDuration:));
     Method mGetDur = class_getClassMethod([UIView class], @selector(animationDuration));
     if (mSetDur && mGetDur) {
@@ -227,7 +217,6 @@ static void initUltimateBoost(void) {
         method_setImplementation(mGetDur, (IMP)hook_animationDuration);
     }
 
-    // Hook UIScrollView touch delay & kunci decelerationRate 0.999
     Class svCls = [UIScrollView class];
     Method mSvFrame = class_getInstanceMethod(svCls, @selector(initWithFrame:));
     Method mSvCoder = class_getInstanceMethod(svCls, @selector(initWithCoder:));
@@ -246,8 +235,8 @@ static void initUltimateBoost(void) {
     }
 
     NSURLCache *sharedCache = [NSURLCache sharedURLCache];
-    [sharedCache setMemoryCapacity:6 * 1024 * 1024];
-    [sharedCache setDiskCapacity:30 * 1024 * 1024];
+    [sharedCache setMemoryCapacity:12 * 1024 * 1024];
+    [sharedCache setDiskCapacity:50 * 1024 * 1024];
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
 
@@ -263,7 +252,6 @@ static void initUltimateBoost(void) {
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification * _Nonnull note) {
         boostAllWindows();
-        cleanSafeLibraryCacheIfNeeded();
     }];
 
     [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
@@ -277,7 +265,8 @@ static void initUltimateBoost(void) {
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification * _Nonnull note) {
-        deepMemoryRelief();
+        // Lepas prioritas core performa saat masuk background agar tidak mengganggu app lain
+        pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
         cleanSafeLibraryCacheIfNeeded();
     }];
 }
