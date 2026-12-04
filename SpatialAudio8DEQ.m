@@ -35,7 +35,8 @@ typedef NS_ENUM(NSInteger, AudioEQPresetMode) {
     AudioEQPresetModeBassClarity = 1,
     AudioEQPresetModeSpatialWide = 2,
     AudioEQPresetModeSpatial8D = 3,
-    AudioEQPresetModeCustomLua = 4
+    AudioEQPresetMode8DPure = 4,
+    AudioEQPresetModeCustomLua = 5
 };
 
 typedef enum {
@@ -59,7 +60,7 @@ typedef struct {
 static volatile AudioEQPresetMode g_audioMode = AudioEQPresetModeSpatialWide;
 static float g_orbitPhase = 0.0f;
 static float g_orbitDurationSec = 6.5f;
-static float g_preampLinear = 0.67f; // ~ -3.5 dB headroom aman untuk Lossless
+static float g_preampLinear = 0.85f; // Seimbang agar volume tetap kencang & tidak pecah
 static BOOL g_luaSpatial8D = NO;
 static char g_customPresetName[64] = "Custom Lua";
 
@@ -67,7 +68,6 @@ static BiquadBand g_bands[MAX_EQ_BANDS];
 static volatile int g_bandCount = 0;
 static float g_currentSampleRate = 44100.0f;
 
-// Smooth binaural head-shadow & crossfeed state (tanpa delay kaleng/comb-filter)
 static float g_headShadowL = 0.0f;
 static float g_headShadowR = 0.0f;
 static float g_xfeedL = 0.0f;
@@ -95,7 +95,7 @@ static volatile uint32_t g_lastTapBits = 0;
 static char g_lastAssetInfo[96] = "none";
 
 // =========================================================================
-// Biquad EQ & Clean Audiophile Spatial / 8D DSP Engine
+// Biquad EQ & Loudness-Compensated Binaural 8D / Spatial DSP Engine
 // =========================================================================
 static void resetDSPFilterStates(void) {
     for (int b = 0; b < MAX_EQ_BANDS; b++) {
@@ -152,16 +152,15 @@ static void computeBiquadCoeff(BiquadBand *b, float fs) {
     b->a2 = a2 / a0;
 }
 
-// Preset bawaan bersih & presisi untuk audio Lossless (tanpa clipping / mendem)
 static void loadDefaultLosslessBands(float fs) {
     g_bandCount = 0;
-    g_preampLinear = powf(10.0f, -3.5f / 20.0f); // -3.5 dB headroom bersih
+    g_preampLinear = 0.85f;
     g_orbitDurationSec = 6.5f;
 
     memset(g_bands, 0, sizeof(g_bands));
-    g_bands[0] = (BiquadBand){ .type = BandTypeLowShelf,  .freq = 60.0f,    .gain = 4.0f,  .q = 0.71f }; // Sub-bass dalam & empuk
-    g_bands[1] = (BiquadBand){ .type = BandTypePeaking,   .freq = 320.0f,   .gain = -1.2f, .q = 1.30f }; // Bersihkan kesan mendem
-    g_bands[2] = (BiquadBand){ .type = BandTypeHighShelf, .freq = 10500.0f, .gain = 2.2f,  .q = 0.71f }; // Detail treble Lossless
+    g_bands[0] = (BiquadBand){ .type = BandTypeLowShelf,  .freq = 60.0f,    .gain = 4.0f,  .q = 0.71f };
+    g_bands[1] = (BiquadBand){ .type = BandTypePeaking,   .freq = 320.0f,   .gain = -1.2f, .q = 1.30f };
+    g_bands[2] = (BiquadBand){ .type = BandTypeHighShelf, .freq = 10500.0f, .gain = 2.2f,  .q = 0.71f };
     for (int i = 0; i < 3; i++) computeBiquadCoeff(&g_bands[i], fs);
     resetDSPFilterStates();
     g_bandCount = 3;
@@ -274,7 +273,6 @@ static inline float processAllBandsSample(int ch, float sample) {
         BiquadBand *f = &g_bands[b];
         float y = f->b0 * s + f->b1 * f->x1[ch] + f->b2 * f->x2[ch]
                             - f->a1 * f->y1[ch] - f->a2 * f->y2[ch];
-        // Lindungi dari denormal / NaN saat sample rate berubah drastis
         if (!isfinite(y)) y = 0.0f;
         f->x2[ch] = f->x1[ch];
         f->x1[ch] = s;
@@ -287,46 +285,46 @@ static inline float processAllBandsSample(int ch, float sample) {
 
 static inline float softLimiter(float s) {
     if (!isfinite(s)) return 0.0f;
-    if (s > 0.95f) return 0.95f + 0.05f * tanhf((s - 0.95f) * 6.0f);
-    if (s < -0.95f) return -0.95f + 0.05f * tanhf((s + 0.95f) * 6.0f);
+    if (s > 0.97f) return 0.97f + 0.03f * tanhf((s - 0.97f) * 7.0f);
+    if (s < -0.97f) return -0.97f + 0.03f * tanhf((s + 0.97f) * 7.0f);
     return s;
 }
 
 static inline void processStereoFrameDSP(float *lInOut, float *rInOut, AudioEQPresetMode mode, float angularStep) {
-    float l = processAllBandsSample(0, *lInOut);
-    float r = processAllBandsSample(1, *rInOut);
+    BOOL applyEQ = (mode != AudioEQPresetMode8DPure);
+    float l = applyEQ ? processAllBandsSample(0, *lInOut) : (*lInOut * 1.05f);
+    float r = applyEQ ? processAllBandsSample(1, *rInOut) : (*rInOut * 1.05f);
 
     if (mode == AudioEQPresetModeSpatialWide) {
-        // Mid-Side Stereo Widener bersih (ala panggung/Dolby tanpa gema kaleng)
         float mid  = 0.5f * (l + r);
-        float side = 0.5f * (l - r) * 1.42f; // Lebarkan soundstage stereo secara natural
-        // Crossfeed halus frekuensi rendah agar tetap nyaman di earphone
+        float side = 0.5f * (l - r) * 1.42f;
         g_xfeedL += 0.08f * (l - g_xfeedL);
         g_xfeedR += 0.08f * (r - g_xfeedR);
-        l = (mid + side) + 0.06f * g_xfeedR;
-        r = (mid - side) + 0.06f * g_xfeedL;
-    } else if (mode == AudioEQPresetModeSpatial8D || (mode == AudioEQPresetModeCustomLua && g_luaSpatial8D)) {
-        // Smooth Binaural 8D Orbit (tanpa delay 2048-sample yang bikin gema kaleng)
+        l = (mid + side) * 1.12f + 0.06f * g_xfeedR;
+        r = (mid - side) * 1.12f + 0.06f * g_xfeedL;
+    } else if (mode == AudioEQPresetModeSpatial8D || mode == AudioEQPresetMode8DPure ||
+               (mode == AudioEQPresetModeCustomLua && g_luaSpatial8D)) {
+        // Constant-power panning (cos/sin * sqrt(2) * loudness boost) supaya volume 8D tetap kencang!
         g_orbitPhase += angularStep;
         if (g_orbitPhase > 2.0f * (float)M_PI) g_orbitPhase -= 2.0f * (float)M_PI;
 
-        float pan = sinf(g_orbitPhase);   // -1 (kiri) -> +1 (kanan)
-        float depth = cosf(g_orbitPhase); // +1 (depan) -> -1 (belakang kepala)
+        float angle = 0.5f * (float)M_PI * (1.0f + sinf(g_orbitPhase)); // 0 .. pi/2
+        float depth = cosf(g_orbitPhase); // +1 (depan) -> -1 (belakang)
 
-        // Panning binaural halus namun jelas terasa berputar
-        float gainL = 0.62f - 0.42f * pan;
-        float gainR = 0.62f + 0.42f * pan;
+        float cpL = cosf(angle) * 1.4142135f;
+        float cpR = sinf(angle) * 1.4142135f;
+        // Blend 68% constant-power orbit + 32% center anchor agar loudness tidak turun & nyaman di telinga
+        float gainL = 0.32f + 0.68f * cpL;
+        float gainR = 0.32f + 0.68f * cpR;
 
-        // Head-shadow low-pass lembut saat suara lewat belakang kepala
-        float rearMuffle = (depth < 0.0f) ? (0.30f * (-depth)) : 0.0f;
+        float rearMuffle = (depth < 0.0f) ? (0.26f * (-depth)) : 0.0f;
         g_headShadowL += (1.0f - rearMuffle) * (l - g_headShadowL);
         g_headShadowR += (1.0f - rearMuffle) * (r - g_headShadowR);
 
-        // Lebar stereo lembut + crossfeed natural
         float mid  = 0.5f * (g_headShadowL + g_headShadowR);
-        float side = 0.5f * (g_headShadowL - g_headShadowR) * 1.25f;
-        l = (mid + side) * gainL + 0.08f * g_headShadowR;
-        r = (mid - side) * gainR + 0.08f * g_headShadowL;
+        float side = 0.5f * (g_headShadowL - g_headShadowR) * 1.22f;
+        l = ((mid + side) * gainL + 0.08f * g_headShadowR) * 1.15f;
+        r = ((mid - side) * gainR + 0.08f * g_headShadowL) * 1.15f;
     }
 
     *lInOut = softLimiter(l);
@@ -339,7 +337,8 @@ static inline void processStereoFrameDSP(float *lInOut, float *rInOut, AudioEQPr
 static void processPCMBufferList(AudioBufferList *abl, const AudioStreamBasicDescription *asbd, UInt32 inNumberFrames) {
     if (!abl || !asbd || inNumberFrames == 0) return;
     AudioEQPresetMode mode = g_audioMode;
-    if (mode == AudioEQPresetModeOff || g_bandCount <= 0) return;
+    if (mode == AudioEQPresetModeOff) return;
+    if (mode != AudioEQPresetMode8DPure && g_bandCount <= 0) return;
     if (asbd->mFormatID != kAudioFormatLinearPCM) return;
 
     float fs = asbd->mSampleRate > 0 ? (float)asbd->mSampleRate : 44100.0f;
@@ -562,7 +561,7 @@ static void processPCMBufferList(AudioBufferList *abl, const AudioStreamBasicDes
         g_activeEngineHit = 1;
         g_cntEngineFrames += frameCount;
 
-        if (g_audioMode != AudioEQPresetModeOff && g_bandCount > 0) {
+        if (g_audioMode != AudioEQPresetModeOff) {
             processPCMBufferList(outputData, &asbd, frameCount);
         }
         return noErr;
@@ -712,7 +711,7 @@ static void tap_ProcessCallback(MTAudioProcessingTapRef tap,
     g_activeEngineHit = 2;
     g_cntAVPlayerTapFrames += (uint64_t)(*numberFramesOut);
 
-    if (g_audioMode == AudioEQPresetModeOff || g_bandCount <= 0) return;
+    if (g_audioMode == AudioEQPresetModeOff) return;
 
     iBaalTapContext *ctx = (iBaalTapContext *)MTAudioProcessingTapGetStorage(tap);
     AudioStreamBasicDescription asbd = {0};
@@ -820,7 +819,6 @@ static void applyOurTapToItem(AVPlayerItem *item, AVAudioMix *baseMixOrNil, AVPl
     recordAssetInfo(item, audioTracks.count);
 
     if (audioTracks.count == 0) {
-        // Minta asset memuat daftar tracks secara asinkron agar langsung terpasang sebelum play selesai buffering
         if (item.asset && ![objc_getAssociatedObject(item, "iBaalAsyncRequested") boolValue]) {
             objc_setAssociatedObject(item, "iBaalAsyncRequested", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             __weak AVPlayerItem *weakItem = item;
@@ -838,7 +836,7 @@ static void applyOurTapToItem(AVPlayerItem *item, AVAudioMix *baseMixOrNil, AVPl
     }
 
     if (!baseMixOrNil && itemHasValidOurTap(item, audioTracks)) {
-        return; // Sudah terpasang utuh di semua audio track
+        return;
     }
 
     MTAudioProcessingTapRef tap = createOurTap();
@@ -847,7 +845,6 @@ static void applyOurTapToItem(AVPlayerItem *item, AVAudioMix *baseMixOrNil, AVPl
     NSMutableArray<AVAudioMixInputParameters *> *newParams = [NSMutableArray array];
     NSMutableSet<NSNumber *> *coveredIDs = [NSMutableSet set];
 
-    // Pertahankan parameter volume/fade milik Octave jika ada, sambil menyuntikkan tap kita
     if (baseMixOrNil && baseMixOrNil.inputParameters.count > 0) {
         for (AVAudioMixInputParameters *origP in baseMixOrNil.inputParameters) {
             AVMutableAudioMixInputParameters *mutP = [origP mutableCopy];
@@ -885,7 +882,6 @@ static void applyOurTapToItem(AVPlayerItem *item, AVAudioMix *baseMixOrNil, AVPl
         g_cntAVPlayerItems++;
     }
 
-    // Catat frame saat tap dipasang untuk mendeteksi bila AVPlayer butuh micro-seek rebind
     objc_setAssociatedObject(item, "iBaalFramesAtAttach", @(g_cntAVPlayerTapFrames), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(item, "iBaalAttachTime", @([[NSDate date] timeIntervalSince1970]), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
@@ -951,7 +947,6 @@ static void hook_itemSetAudioMix(AVPlayerItem *self, SEL _cmd, AVAudioMix *mix) 
         return;
     }
 
-    // Jika aplikasi mencoba mengosongkan audioMix padahal tap kita sedang aktif, abaikan
     if (!mix) {
         NSArray<AVAssetTrack *> *tracks = collectAudioTracksForItem(self);
         if (tracks.count > 0 && itemHasValidOurTap(self, tracks)) {
@@ -962,7 +957,6 @@ static void hook_itemSetAudioMix(AVPlayerItem *self, SEL _cmd, AVAudioMix *mix) 
         return;
     }
 
-    // Jika aplikasi memasang audioMix miliknya sendiri (volume/crossfade/ReplayGain), suntikkan tap kita ke dalamnya!
     BOOL alreadyHasOurs = NO;
     for (AVAudioMixInputParameters *p in mix.inputParameters) {
         if (isOurTapRef(p.audioTapProcessor)) {
@@ -980,7 +974,7 @@ static void hook_itemSetAudioMix(AVPlayerItem *self, SEL _cmd, AVAudioMix *mix) 
 }
 
 // =========================================================================
-// LAPIS 3: AVSampleBufferAudioRenderer (Custom FLAC/ALAC/Lossless Decoder)
+// LAPIS 3: AVSampleBufferAudioRenderer (Custom Lossless / YouTube / etc.)
 // =========================================================================
 static void (*orig_enqueueSampleBuffer)(id, SEL, CMSampleBufferRef);
 static void hook_enqueueSampleBuffer(AVSampleBufferAudioRenderer *self, SEL _cmd, CMSampleBufferRef sampleBuffer) {
@@ -997,7 +991,7 @@ static void hook_enqueueSampleBuffer(AVSampleBufferAudioRenderer *self, SEL _cmd
                 CMItemCount numSamples = CMSampleBufferGetNumSamples(sampleBuffer);
                 g_cntSBRFrames += (uint64_t)numSamples;
 
-                if (g_audioMode != AudioEQPresetModeOff && g_bandCount > 0 && numSamples > 0) {
+                if (g_audioMode != AudioEQPresetModeOff && numSamples > 0) {
                     size_t ablSize = 0;
                     CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sampleBuffer, &ablSize, NULL, 0, NULL, NULL, 0, NULL);
                     if (ablSize > 0) {
@@ -1051,7 +1045,7 @@ static OSStatus wrappedInputRenderCallback(void *inRefCon,
     if (status == noErr && ioData) {
         g_activeEngineHit = 4;
         g_cntAUCallbackFrames += inNumberFrames;
-        if (g_audioMode != AudioEQPresetModeOff && g_bandCount > 0) {
+        if (g_audioMode != AudioEQPresetModeOff) {
             AudioStreamBasicDescription asbd = {0};
             UInt32 sz = sizeof(asbd);
             if (AudioUnitGetProperty(ctx->unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, inBusNumber, &asbd, &sz) == noErr) {
@@ -1103,7 +1097,7 @@ static OSStatus hook_AudioQueueEnqueueBuffer(AudioQueueRef inAQ,
             UInt32 frames = inBuffer->mAudioDataByteSize / asbd.mBytesPerFrame;
             g_activeEngineHit = 5;
             g_cntAQFrames += frames;
-            if (g_audioMode != AudioEQPresetModeOff && g_bandCount > 0) {
+            if (g_audioMode != AudioEQPresetModeOff) {
                 AudioBufferList abl;
                 abl.mNumberBuffers = 1;
                 abl.mBuffers[0].mNumberChannels = asbd.mChannelsPerFrame;
@@ -1258,11 +1252,11 @@ static NSString *buildDiagnosticReport(void) {
 }
 
 // =========================================================================
-// UI Menu & Document Picker (Ketuk 3 Jari)
+// UI Menu & Document Picker (Tahan 3 Jari / 3-Finger Hold)
 // =========================================================================
 @interface iBaalAudioGestureHandler : NSObject <UIDocumentPickerDelegate>
 + (instancetype)shared;
-- (void)handleThreeFingerTap:(UITapGestureRecognizer *)sender;
+- (void)handleThreeFingerHold:(UILongPressGestureRecognizer *)sender;
 @end
 
 @implementation iBaalAudioGestureHandler
@@ -1339,8 +1333,8 @@ static NSString *buildDiagnosticReport(void) {
     }
 }
 
-- (void)handleThreeFingerTap:(UITapGestureRecognizer *)sender {
-    if (sender.state != UIGestureRecognizerStateEnded) return;
+- (void)handleThreeFingerHold:(UILongPressGestureRecognizer *)sender {
+    if (sender.state != UIGestureRecognizerStateBegan) return;
     UIViewController *topVC = [self topViewController];
     if (!topVC) return;
 
@@ -1368,11 +1362,19 @@ static NSString *buildDiagnosticReport(void) {
         [self showToast:@"iBaal Cert Store • Spatial Wide Lossless ON"];
     }]];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"8D Orbit Smooth + Clean Bass" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+    [sheet addAction:[UIAlertAction actionWithTitle:@"8D Only (Loudness Boost)" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        g_orbitDurationSec = 6.5f;
+        resetDSPFilterStates();
+        g_audioMode = AudioEQPresetMode8DPure;
+        [self forceRebindAllActivePlayers];
+        [self showToast:@"iBaal Cert Store • 8D Only Loud ON"];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"8D Orbit + Clean Lossless Bass" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
         loadDefaultLosslessBands(g_currentSampleRate);
         g_audioMode = AudioEQPresetModeSpatial8D;
         [self forceRebindAllActivePlayers];
-        [self showToast:@"iBaal Cert Store • 8D Orbit Smooth ON"];
+        [self showToast:@"iBaal Cert Store • 8D Orbit + Bass ON"];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"Lossless Bass + Clarity (Stereo)" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
@@ -1448,17 +1450,17 @@ static NSString *buildDiagnosticReport(void) {
 }
 @end
 
-static void attachThreeFingerGestureToWindow(UIWindow *window) {
+static void attachThreeFingerHoldToWindow(UIWindow *window) {
     if (!window) return;
     for (UIGestureRecognizer *gr in window.gestureRecognizers) {
-        if ([gr.name isEqualToString:@"iBaalAudioEQToggle"]) return;
+        if ([gr.name isEqualToString:@"iBaalAudioEQHold"]) return;
     }
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:[iBaalAudioGestureHandler shared] action:@selector(handleThreeFingerTap:)];
-    tap.numberOfTouchesRequired = 3;
-    tap.numberOfTapsRequired = 1;
-    tap.cancelsTouchesInView = NO;
-    tap.name = @"iBaalAudioEQToggle";
-    [window addGestureRecognizer:tap];
+    UILongPressGestureRecognizer *hold = [[UILongPressGestureRecognizer alloc] initWithTarget:[iBaalAudioGestureHandler shared] action:@selector(handleThreeFingerHold:)];
+    hold.numberOfTouchesRequired = 3;
+    hold.minimumPressDuration = 0.35;
+    hold.cancelsTouchesInView = NO;
+    hold.name = @"iBaalAudioEQHold";
+    [window addGestureRecognizer:hold];
 }
 
 __attribute__((constructor))
@@ -1560,7 +1562,6 @@ static void initSpatialAudio8DEQ(void) {
     };
     _dyld_register_func_for_add_image(on_dyld_image_added);
 
-    // Tangkap event saat HLS / streaming item selesai buffering atau ganti kualitas
     [[NSNotificationCenter defaultCenter] addObserverForName:AVPlayerItemNewAccessLogEntryNotification
                                                       object:nil
                                                        queue:[NSOperationQueue mainQueue]
@@ -1571,7 +1572,6 @@ static void initSpatialAudio8DEQ(void) {
         }
     }];
 
-    // Watchdog 0.5 detik: jaga tap tetap nempel + auto micro-seek 1x jika tap telat nempel saat lagu sudah berjalan
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer * _Nonnull timer) {
             NSTimeInterval nowSec = [[NSDate date] timeIntervalSince1970];
@@ -1581,7 +1581,6 @@ static void initSpatialAudio8DEQ(void) {
 
                 applyOurTapToItem(item, nil, p);
 
-                // Jika lagu sedang berputar tapi tap baru terpasang belakangan & frame macet > 1.2 detik, lakukan 1x micro-seek rebind
                 if (p.rate > 0.0f && ![objc_getAssociatedObject(item, "iBaalDidMicroSeek") boolValue]) {
                     NSNumber *attachFrames = objc_getAssociatedObject(item, "iBaalFramesAtAttach");
                     NSNumber *attachTime = objc_getAssociatedObject(item, "iBaalAttachTime");
@@ -1608,7 +1607,7 @@ static void initSpatialAudio8DEQ(void) {
                                                   usingBlock:^(NSNotification * _Nonnull note) {
         UIWindow *win = (UIWindow *)note.object;
         if ([win isKindOfClass:[UIWindow class]]) {
-            attachThreeFingerGestureToWindow(win);
+            attachThreeFingerHoldToWindow(win);
         }
     }];
 }
