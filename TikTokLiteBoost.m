@@ -1,97 +1,151 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <malloc/malloc.h>
+#import <pthread.h>
+
+static BOOL isPurgingTikTok = NO;
+static NSTimeInterval lastTikTokCleanTimestamp = 0;
+
+static BOOL isBatterySafe(void) {
+    UIDevice *device = [UIDevice currentDevice];
+    if (!device.batteryMonitoringEnabled) {
+        device.batteryMonitoringEnabled = YES;
+    }
+    if ([NSProcessInfo processInfo].isLowPowerModeEnabled) {
+        return NO;
+    }
+    float level = device.batteryLevel;
+    if (level >= 0.0f && level <= 0.15f) {
+        return NO;
+    }
+    return YES;
+}
 
 static void flushMemoryOnly(void) {
     NSURLCache *sharedCache = [NSURLCache sharedURLCache];
+    [sharedCache removeAllCachedResponses];
     [sharedCache setMemoryCapacity:0];
     [sharedCache setMemoryCapacity:6 * 1024 * 1024];
-    malloc_zone_pressure_relief(NULL, 0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        malloc_zone_pressure_relief(NULL, 0);
+    });
 }
 
-// Hapus file satu per satu agar file yang terkunci tidak menggagalkan penghapusan file lain
-static void cleanDirectoryContentsSafely(NSFileManager *fm, NSString *dirPath) {
-    if (dirPath.length == 0) return;
-    BOOL isDir = NO;
-    if (![fm fileExistsAtPath:dirPath isDirectory:&isDir] || !isDir) return;
+static BOOL isProtectedAccountOrDraft(NSString *name) {
+    NSString *lower = name.lowercaseString;
+    if ([lower containsString:@"draft"] ||
+        [lower containsString:@"publish"] ||
+        [lower containsString:@"outbox"] ||
+        [lower containsString:@"aweme_user"] ||
+        [lower containsString:@"user_info"] ||
+        [lower containsString:@"login"] ||
+        [lower containsString:@"session"] ||
+        [lower containsString:@"passport"] ||
+        [lower containsString:@"account"] ||
+        [lower containsString:@"token"] ||
+        [lower containsString:@"auth"] ||
+        [lower containsString:@"cookies"] ||
+        [lower containsString:@"keychain"] ||
+        [lower containsString:@"preferences"] ||
+        [lower containsString:@"snapshots"] ||
+        [lower hasSuffix:@".plist"]) {
+        return YES;
+    }
+    return NO;
+}
 
-    NSArray *items = [fm contentsOfDirectoryAtPath:dirPath error:nil];
-    for (NSString *item in items) {
-        // Lindungi folder login, keychain, database akun, dan draft video
-        NSString *lower = item.lowercaseString;
-        if ([lower containsString:@"draft"] ||
-            [lower containsString:@"login"] ||
-            [lower containsString:@"session"] ||
-            [lower containsString:@"passport"] ||
-            [lower containsString:@"cookies"] ||
-            [lower containsString:@"preferences"] ||
-            [lower containsString:@"snapshots"]) {
+static void purgeDirectoryDeeply(NSFileManager *fm, NSString *rootDir, BOOL skipProtection) {
+    if (rootDir.length == 0) return;
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:rootDir isDirectory:&isDir] || !isDir) return;
+
+    NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:rootDir];
+    NSMutableArray *allPaths = [NSMutableArray array];
+    NSString *relPath;
+    while ((relPath = [enumerator nextObject])) {
+        if (!skipProtection && isProtectedAccountOrDraft(relPath)) {
+            [enumerator skipDescendants];
             continue;
         }
+        [allPaths addObject:[rootDir stringByAppendingPathComponent:relPath]];
+    }
 
-        NSString *fullPath = [dirPath stringByAppendingPathComponent:item];
+    for (NSString *fullPath in [allPaths reverseObjectEnumerator]) {
         [fm removeItemAtPath:fullPath error:nil];
     }
 }
 
-static unsigned long long folderSize(NSFileManager *fm, NSString *dirPath) {
-    if (dirPath.length == 0) return 0;
-    unsigned long long size = 0;
-    NSDirectoryEnumerator *enumerator = [fm enumeratorAtPath:dirPath];
-    NSString *file;
-    while ((file = [enumerator nextObject])) {
-        NSDictionary *attrs = [fm attributesOfItemAtPath:[dirPath stringByAppendingPathComponent:file] error:nil];
-        size += [attrs fileSize];
-    }
-    return size;
-}
+static void purgeTikTokDeepCache(BOOL forceNow) {
+    if (isPurgingTikTok || !isBatterySafe()) return;
 
-static void purgeTikTokVideoCacheIfNeeded(void) {
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSString *homeDir = NSHomeDirectory();
-        NSString *cacheDir = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
-        NSString *tmpDir = NSTemporaryDirectory();
-        NSString *docsDir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-        NSString *appSupportDir = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES) firstObject];
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (!forceNow && (now - lastTikTokCleanTimestamp < 300.0)) return;
 
-        // Daftar folder tempat TikTok menumpuk cache video & feed
-        NSArray *targetDirs = @[
-            cacheDir ?: @"",
-            tmpDir ?: @"",
-            [docsDir stringByAppendingPathComponent:@"VideoCache"],
-            [docsDir stringByAppendingPathComponent:@"aweme_cache"],
-            [docsDir stringByAppendingPathComponent:@"TTVideoCache"],
-            [appSupportDir stringByAppendingPathComponent:@"TTVideoCache"],
-            [appSupportDir stringByAppendingPathComponent:@"VideoCache"],
-            [appSupportDir stringByAppendingPathComponent:@"ByteDance"],
-            [homeDir stringByAppendingPathComponent:@"Library/SplashBoard"]
-        ];
+    isPurgingTikTok = YES;
+    lastTikTokCleanTimestamp = now;
 
-        unsigned long long totalSize = 0;
-        for (NSString *dir in targetDirs) {
-            totalSize += folderSize(fm, dir);
+    UIApplication *app = [UIApplication sharedApplication];
+    __block UIBackgroundTaskIdentifier cleanTask = UIBackgroundTaskInvalid;
+    cleanTask = [app beginBackgroundTaskWithName:@"TikTokDeepPurge" expirationHandler:^{
+        if (cleanTask != UIBackgroundTaskInvalid) {
+            [app endBackgroundTask:cleanTask];
+            cleanTask = UIBackgroundTaskInvalid;
         }
+        isPurgingTikTok = NO;
+    }];
 
-        // Bersihkan otomatis begitu tumpukan cache melewati 150 MB
-        if (totalSize > 150ULL * 1024ULL * 1024ULL) {
-            for (NSString *dir in targetDirs) {
-                cleanDirectoryContentsSafely(fm, dir);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
+        @autoreleasepool {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSString *homeDir = NSHomeDirectory();
+            NSString *cacheDir = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES) firstObject];
+            NSString *tmpDir = NSTemporaryDirectory();
+            NSString *docsDir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+            NSString *appSupportDir = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES) firstObject];
+
+            // 1. Caches & tmp murni sampah (hapus total termasuk .sqlite cache)
+            purgeDirectoryDeeply(fm, cacheDir, YES);
+            purgeDirectoryDeeply(fm, tmpDir, YES);
+
+            if (homeDir.length > 0) {
+                purgeDirectoryDeeply(fm, [homeDir stringByAppendingPathComponent:@"Library/SplashBoard"], YES);
+                purgeDirectoryDeeply(fm, [homeDir stringByAppendingPathComponent:@"Library/Logs"], YES);
+                purgeDirectoryDeeply(fm, [homeDir stringByAppendingPathComponent:@"Library/WebKit/WebsiteData"], YES);
+            }
+
+            // 2. Documents & Application Support (lindungi sesi akun & draft, sapu bersih sisanya)
+            NSArray *roots = @[docsDir ?: @"", appSupportDir ?: @""];
+            for (NSString *root in roots) {
+                if (root.length == 0) continue;
+                NSArray *items = [fm contentsOfDirectoryAtPath:root error:nil];
+                for (NSString *item in items) {
+                    if (isProtectedAccountOrDraft(item)) continue;
+                    NSString *fullPath = [root stringByAppendingPathComponent:item];
+                    purgeDirectoryDeeply(fm, fullPath, NO);
+                    [fm removeItemAtPath:fullPath error:nil];
+                }
             }
         }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (cleanTask != UIBackgroundTaskInvalid) {
+                [app endBackgroundTask:cleanTask];
+                cleanTask = UIBackgroundTaskInvalid;
+            }
+            isPurgingTikTok = NO;
+        });
     });
 }
 
 static void applyInitialOptimization(void) {
     NSURLCache *sharedCache = [NSURLCache sharedURLCache];
     [sharedCache setMemoryCapacity:6 * 1024 * 1024];
-    [sharedCache setDiskCapacity:25 * 1024 * 1024];
+    [sharedCache setDiskCapacity:20 * 1024 * 1024];
 
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if ([scene isKindOfClass:[UIWindowScene class]]) {
             UIWindowScene *windowScene = (UIWindowScene *)scene;
             for (UIWindow *window in windowScene.windows) {
-                window.layer.drawsAsynchronously = YES;
                 window.layer.shouldRasterize = NO;
             }
         }
@@ -100,9 +154,10 @@ static void applyInitialOptimization(void) {
 
 __attribute__((constructor))
 static void initTikTokLiteBoost(void) {
+    [UIDevice currentDevice].batteryMonitoringEnabled = YES;
     NSURLCache *sharedCache = [NSURLCache sharedURLCache];
     [sharedCache setMemoryCapacity:6 * 1024 * 1024];
-    [sharedCache setDiskCapacity:25 * 1024 * 1024];
+    [sharedCache setDiskCapacity:20 * 1024 * 1024];
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
 
@@ -118,14 +173,16 @@ static void initTikTokLiteBoost(void) {
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification * _Nonnull note) {
         applyInitialOptimization();
+        purgeTikTokDeepCache(NO);
     }];
 
     [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification * _Nonnull note) {
+        pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
         flushMemoryOnly();
-        purgeTikTokVideoCacheIfNeeded();
+        purgeTikTokDeepCache(YES);
     }];
 
     [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
