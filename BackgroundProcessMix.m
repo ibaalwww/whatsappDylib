@@ -9,13 +9,13 @@
 #import <math.h>
 
 typedef NS_ENUM(NSInteger, iBaalBgMode) {
-    iBaalBgModePocketShort = 0,
-    iBaalBgModeForegroundReconnect = 1,
+    iBaalBgModeForegroundReconnect = 0,
+    iBaalBgModePocketShort = 1,
     iBaalBgModeExtendedKeepAlive = 2,
     iBaalBgModeOffSleep = 3
 };
 
-static volatile iBaalBgMode g_bgMode = iBaalBgModePocketShort;
+static volatile iBaalBgMode g_bgMode = iBaalBgModeForegroundReconnect;
 static volatile uint64_t g_cntBgTasks = 0;
 static volatile uint64_t g_cntReconnects = 0;
 static volatile uint64_t g_cntAutoStops = 0;
@@ -45,6 +45,10 @@ static void refreshBgTelemetry(void) {
     if (!oldMon) dev.batteryMonitoringEnabled = YES;
     g_batteryLevel = dev.batteryLevel;
     if (!oldMon) dev.batteryMonitoringEnabled = NO;
+}
+
+static BOOL isOtherAppAudioActive(void) {
+    return [[AVAudioSession sharedInstance] isOtherAudioPlaying];
 }
 
 static NSData *buildSilentWavData(void) {
@@ -155,18 +159,22 @@ static void beginManagedBackgroundTask(CFTimeInterval maxDurationSec) {
     stopGuardTimer();
     if (maxDurationSec > 0.0) {
         g_bgGuardTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-        uint64_t intervalNs = (uint64_t)(15.0 * NSEC_PER_SEC);
+        uint64_t intervalNs = (uint64_t)(30.0 * NSEC_PER_SEC);
         dispatch_source_set_timer(g_bgGuardTimer,
                                   dispatch_time(DISPATCH_TIME_NOW, intervalNs),
                                   intervalNs,
-                                  (uint64_t)(2.0 * NSEC_PER_SEC));
+                                  (uint64_t)(4.0 * NSEC_PER_SEC));
         dispatch_source_set_event_handler(g_bgGuardTimer, ^{
             refreshBgTelemetry();
-            BOOL lowBat = (g_batteryLevel >= 0.0f && g_batteryLevel < 0.22f);
-            BOOL highThermal = (g_thermal >= NSProcessInfoThermalStateSerious);
+            BOOL otherPlaying = isOtherAppAudioActive();
+            BOOL lowBat = (g_batteryLevel >= 0.0f && g_batteryLevel < 0.25f);
+            NSProcessInfoThermalState maxThermal = (g_bgMode == iBaalBgModePocketShort)
+                ? NSProcessInfoThermalStateFair
+                : NSProcessInfoThermalStateSerious;
+            BOOL highThermal = (g_thermal >= maxThermal);
             CFTimeInterval elapsed = (g_bgSessionStart > 0.0) ? (CACurrentMediaTime() - g_bgSessionStart) : 0.0;
 
-            if (lowBat || highThermal || elapsed >= maxDurationSec) {
+            if (otherPlaying || lowBat || highThermal || elapsed >= maxDurationSec) {
                 g_cntAutoStops++;
                 enforceOffSleepState();
             } else if (g_bgMode == iBaalBgModePocketShort || g_bgMode == iBaalBgModeExtendedKeepAlive) {
@@ -187,24 +195,26 @@ static void onAppDidEnterBackgroundHandler(void) {
     refreshBgTelemetry();
     g_bgSessionStart = CACurrentMediaTime();
 
-    if (g_bgMode == iBaalBgModePocketShort) {
-        BOOL okBat = (g_batteryLevel < 0.0f || g_batteryLevel >= 0.20f);
-        if (okBat && g_thermal < NSProcessInfoThermalStateSerious) {
-            startSilentKeepAliveIfNeeded();
-            beginManagedBackgroundTask(600.0);
+    BOOL otherAudio = isOtherAppAudioActive();
+
+    if (g_bgMode == iBaalBgModeForegroundReconnect || g_bgMode == iBaalBgModeOffSleep) {
+        enforceOffSleepState();
+    } else if (g_bgMode == iBaalBgModePocketShort) {
+        BOOL okBat = (g_batteryLevel < 0.0f || g_batteryLevel >= 0.25f);
+        if (!otherAudio && okBat && g_thermal < NSProcessInfoThermalStateFair) {
+            beginManagedBackgroundTask(180.0);
         } else {
             enforceOffSleepState();
         }
     } else if (g_bgMode == iBaalBgModeExtendedKeepAlive) {
         BOOL okBat = (g_batteryLevel < 0.0f || g_batteryLevel >= 0.25f);
-        if (okBat && g_thermal < NSProcessInfoThermalStateSerious) {
+        if (!otherAudio && okBat && g_thermal < NSProcessInfoThermalStateSerious) {
             startSilentKeepAliveIfNeeded();
             beginManagedBackgroundTask(2400.0);
         } else {
+            g_cntAutoStops++;
             enforceOffSleepState();
         }
-    } else if (g_bgMode == iBaalBgModeForegroundReconnect || g_bgMode == iBaalBgModeOffSleep) {
-        enforceOffSleepState();
     }
 }
 
@@ -342,11 +352,11 @@ static UIImage *createiBaalCertBadgeIcon(CGSize size) {
 
 - (void)onTap:(UIButton *)sender {
     NSInteger t = sender.tag;
-    iBaalBgMode m = iBaalBgModePocketShort;
+    iBaalBgMode m = iBaalBgModeForegroundReconnect;
     BOOL pick = NO;
     BOOL sweep = NO;
-    if (t == 1) { m = iBaalBgModePocketShort; pick = YES; }
-    else if (t == 2) { m = iBaalBgModeForegroundReconnect; pick = YES; }
+    if (t == 1) { m = iBaalBgModeForegroundReconnect; pick = YES; }
+    else if (t == 2) { m = iBaalBgModePocketShort; pick = YES; }
     else if (t == 3) { m = iBaalBgModeExtendedKeepAlive; pick = YES; }
     else if (t == 4) { sweep = YES; }
     else if (t == 5) { m = iBaalBgModeOffSleep; pick = YES; }
@@ -413,20 +423,20 @@ static UIImage *createiBaalCertBadgeIcon(CGSize size) {
     stack.spacing = 6;
     stack.distribution = UIStackViewDistributionFill;
 
-    [stack addArrangedSubview:[self modeBtn:@"1. Pocket / Short Guard (Max 10m)"
-                                       sub:@"Tahan sesi singkat saat masuk kantong, auto-stop"
-                                    active:(cur == iBaalBgModePocketShort)
+    [stack addArrangedSubview:[self modeBtn:@"1. Notif & Wake Boost (Default)"
+                                       sub:@"Adem di BG, notif tetap jalan, ngebut pas dibuka"
+                                    active:(cur == iBaalBgModeForegroundReconnect)
                                     danger:NO
                                        tag:1]];
 
-    [stack addArrangedSubview:[self modeBtn:@"2. Foreground Reconnect & Boost"
-                                       sub:@"Hemat baterai pas lock; refresh saat dibuka lagi"
-                                    active:(cur == iBaalBgModeForegroundReconnect)
+    [stack addArrangedSubview:[self modeBtn:@"2. Pocket / Short Guard (Max 3m)"
+                                       sub:@"Task ringan 3m tanpa audio loop, auto-stop cepat"
+                                    active:(cur == iBaalBgModePocketShort)
                                     danger:NO
                                        tag:2]];
 
     [stack addArrangedSubview:[self modeBtn:@"3. Extended Keep-Alive (Manual)"
-                                       sub:@"Tahan lebih lama (auto-off jika bat <22% / panas)"
+                                       sub:@"Tahan lebih lama (auto-yield jika sosmed/panas)"
                                     active:(cur == iBaalBgModeExtendedKeepAlive)
                                     danger:NO
                                        tag:3]];
@@ -438,7 +448,7 @@ static UIImage *createiBaalCertBadgeIcon(CGSize size) {
                                        tag:4]];
 
     [stack addArrangedSubview:[self modeBtn:@"4. OFF / Sleep Mode (Aman Tidur)"
-                                       sub:@"Matikan keep-alive & biarkan sleep normal"
+                                       sub:@"Matikan semua keep-alive & biarkan sleep normal"
                                     active:(cur == iBaalBgModeOffSleep)
                                     danger:YES
                                        tag:5]];
@@ -557,8 +567,8 @@ static UIImage *createiBaalCertBadgeIcon(CGSize size) {
         if (m == iBaalBgModeOffSleep || m == iBaalBgModeForegroundReconnect) {
             enforceOffSleepState();
         }
-        NSString *label = @"Pocket / Short Guard";
-        if (m == iBaalBgModeForegroundReconnect) label = @"Foreground Reconnect";
+        NSString *label = @"Notif & Wake Boost";
+        if (m == iBaalBgModePocketShort) label = @"Pocket / Short Guard";
         else if (m == iBaalBgModeExtendedKeepAlive) label = @"Extended Keep-Alive";
         else if (m == iBaalBgModeOffSleep) label = @"OFF / Sleep Mode";
         [weakSelf toast:[NSString stringWithFormat:@"BG: %@", label]];
