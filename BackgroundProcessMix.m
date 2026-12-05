@@ -6,18 +6,17 @@
 #import <stdlib.h>
 #import <string.h>
 #import <stdint.h>
-#import <math.h>
 
 typedef NS_ENUM(NSInteger, iBaalBgMode) {
-    iBaalBgModeForegroundReconnect = 0,
-    iBaalBgModePocketShort = 1,
-    iBaalBgModeExtendedKeepAlive = 2,
-    iBaalBgModeOffSleep = 3
+    iBaalBgModeNotifBoost = 0,     // Default: 0 background overhead, let iOS APNs push run natively, fast wake on open
+    iBaalBgModePocket3Min = 1,     // Optional: max 3 min lightweight task, zero audio loop
+    iBaalBgModeExtended = 2,       // Optional: silent audio + task, auto-stops on TikTok/audio/heat/low battery
+    iBaalBgModeOffSleep = 3        // Full off for overnight sleep
 };
 
-static volatile iBaalBgMode g_bgMode = iBaalBgModeForegroundReconnect;
+static volatile iBaalBgMode g_bgMode = iBaalBgModeNotifBoost;
 static volatile uint64_t g_cntBgTasks = 0;
-static volatile uint64_t g_cntReconnects = 0;
+static volatile uint64_t g_cntWakeBoosts = 0;
 static volatile uint64_t g_cntAutoStops = 0;
 static volatile uint64_t g_ramMB = 0;
 static volatile NSInteger g_thermal = 0;
@@ -25,10 +24,11 @@ static volatile float g_batteryLevel = -1.0f;
 
 static UIBackgroundTaskIdentifier g_bgTaskId = 0;
 static CFTimeInterval g_bgSessionStart = 0.0;
+static CFTimeInterval g_lastSweepTime = 0.0;
 static dispatch_source_t g_bgGuardTimer = nil;
-static AVAudioPlayer *g_silentKeepAlivePlayer = nil;
+static AVAudioPlayer *g_silentPlayer = nil;
 
-static uint64_t readBgFootprintMB(void) {
+static uint64_t readFootprintMB(void) {
     task_vm_info_data_t info;
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
@@ -37,21 +37,21 @@ static uint64_t readBgFootprintMB(void) {
     return 0;
 }
 
-static void refreshBgTelemetry(void) {
-    g_ramMB = readBgFootprintMB();
+static void refreshTelemetry(void) {
+    g_ramMB = readFootprintMB();
     g_thermal = (NSInteger)[[NSProcessInfo processInfo] thermalState];
     UIDevice *dev = [UIDevice currentDevice];
-    BOOL oldMon = dev.batteryMonitoringEnabled;
-    if (!oldMon) dev.batteryMonitoringEnabled = YES;
+    BOOL prevMon = dev.batteryMonitoringEnabled;
+    if (!prevMon) dev.batteryMonitoringEnabled = YES;
     g_batteryLevel = dev.batteryLevel;
-    if (!oldMon) dev.batteryMonitoringEnabled = NO;
+    if (!prevMon) dev.batteryMonitoringEnabled = NO;
 }
 
-static BOOL isOtherAppAudioActive(void) {
+static BOOL isOtherAudioPlayingNow(void) {
     return [[AVAudioSession sharedInstance] isOtherAudioPlaying];
 }
 
-static NSData *buildSilentWavData(void) {
+static NSData *createSilentWav(void) {
     const uint32_t sampleRate = 8000;
     const uint32_t numChannels = 1;
     const uint32_t bitsPerSample = 16;
@@ -91,18 +91,16 @@ static NSData *buildSilentWavData(void) {
     return wav;
 }
 
-static void stopSilentKeepAlive(void) {
-    if (g_silentKeepAlivePlayer) {
-        [g_silentKeepAlivePlayer stop];
-        g_silentKeepAlivePlayer = nil;
+static void stopSilentPlayer(void) {
+    if (g_silentPlayer) {
+        [g_silentPlayer stop];
+        g_silentPlayer = nil;
     }
 }
 
-static void startSilentKeepAliveIfNeeded(void) {
-    if (g_silentKeepAlivePlayer) {
-        if (!g_silentKeepAlivePlayer.isPlaying) {
-            [g_silentKeepAlivePlayer play];
-        }
+static void startSilentPlayerIfNeeded(void) {
+    if (g_silentPlayer) {
+        if (!g_silentPlayer.isPlaying) [g_silentPlayer play];
         return;
     }
     AVAudioSession *sess = [AVAudioSession sharedInstance];
@@ -112,18 +110,17 @@ static void startSilentKeepAliveIfNeeded(void) {
                 error:&err];
     [sess setActive:YES error:&err];
 
-    NSData *wav = buildSilentWavData();
-    AVAudioPlayer *player = [[AVAudioPlayer alloc] initWithData:wav error:&err];
+    AVAudioPlayer *player = [[AVAudioPlayer alloc] initWithData:createSilentWav() error:&err];
     if (player) {
         player.numberOfLoops = -1;
         player.volume = 0.0f;
         [player prepareToPlay];
         [player play];
-        g_silentKeepAlivePlayer = player;
+        g_silentPlayer = player;
     }
 }
 
-static void endActiveBgTask(void) {
+static void endBgTaskNow(void) {
     UIApplication *app = [UIApplication sharedApplication];
     if (g_bgTaskId != UIBackgroundTaskInvalid) {
         [app endBackgroundTask:g_bgTaskId];
@@ -131,122 +128,125 @@ static void endActiveBgTask(void) {
     }
 }
 
-static void stopGuardTimer(void) {
+static void cancelGuardTimer(void) {
     if (g_bgGuardTimer) {
         dispatch_source_cancel(g_bgGuardTimer);
         g_bgGuardTimer = nil;
     }
 }
 
-static void enforceOffSleepState(void) {
-    stopGuardTimer();
-    stopSilentKeepAlive();
-    endActiveBgTask();
+static void cleanAllBackgroundWork(void) {
+    cancelGuardTimer();
+    stopSilentPlayer();
+    endBgTaskNow();
     g_bgSessionStart = 0.0;
 }
 
-static void beginManagedBackgroundTask(CFTimeInterval maxDurationSec) {
+static void startBoundedBgTask(CFTimeInterval maxSeconds) {
     UIApplication *app = [UIApplication sharedApplication];
     if (!app) return;
-    endActiveBgTask();
-    g_bgTaskId = [app beginBackgroundTaskWithName:@"iBaalBgSessionTask" expirationHandler:^{
-        endActiveBgTask();
+    endBgTaskNow();
+    g_bgTaskId = [app beginBackgroundTaskWithName:@"iBaalBgGuard" expirationHandler:^{
+        endBgTaskNow();
     }];
     if (g_bgTaskId != UIBackgroundTaskInvalid) {
         g_cntBgTasks++;
     }
 
-    stopGuardTimer();
-    if (maxDurationSec > 0.0) {
+    cancelGuardTimer();
+    if (maxSeconds > 0.0) {
         g_bgGuardTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-        uint64_t intervalNs = (uint64_t)(30.0 * NSEC_PER_SEC);
+        uint64_t intervalNs = (uint64_t)(25.0 * NSEC_PER_SEC);
         dispatch_source_set_timer(g_bgGuardTimer,
                                   dispatch_time(DISPATCH_TIME_NOW, intervalNs),
                                   intervalNs,
-                                  (uint64_t)(4.0 * NSEC_PER_SEC));
+                                  (uint64_t)(3.0 * NSEC_PER_SEC));
         dispatch_source_set_event_handler(g_bgGuardTimer, ^{
-            refreshBgTelemetry();
-            BOOL otherPlaying = isOtherAppAudioActive();
+            refreshTelemetry();
+            BOOL otherPlaying = isOtherAudioPlayingNow();
             BOOL lowBat = (g_batteryLevel >= 0.0f && g_batteryLevel < 0.25f);
-            NSProcessInfoThermalState maxThermal = (g_bgMode == iBaalBgModePocketShort)
+            NSProcessInfoThermalState limitThermal = (g_bgMode == iBaalBgModePocket3Min)
                 ? NSProcessInfoThermalStateFair
                 : NSProcessInfoThermalStateSerious;
-            BOOL highThermal = (g_thermal >= maxThermal);
+            BOOL tooWarm = (g_thermal >= limitThermal);
             CFTimeInterval elapsed = (g_bgSessionStart > 0.0) ? (CACurrentMediaTime() - g_bgSessionStart) : 0.0;
 
-            if (otherPlaying || lowBat || highThermal || elapsed >= maxDurationSec) {
+            if (otherPlaying || lowBat || tooWarm || elapsed >= maxSeconds) {
                 g_cntAutoStops++;
-                enforceOffSleepState();
-            } else if (g_bgMode == iBaalBgModePocketShort || g_bgMode == iBaalBgModeExtendedKeepAlive) {
-                if (g_bgTaskId == UIBackgroundTaskInvalid) {
-                    UIApplication *a = [UIApplication sharedApplication];
-                    g_bgTaskId = [a beginBackgroundTaskWithName:@"iBaalBgRenewTask" expirationHandler:^{
-                        endActiveBgTask();
-                    }];
-                    if (g_bgTaskId != UIBackgroundTaskInvalid) g_cntBgTasks++;
-                }
+                cleanAllBackgroundWork();
+            } else if (g_bgTaskId == UIBackgroundTaskInvalid) {
+                UIApplication *a = [UIApplication sharedApplication];
+                g_bgTaskId = [a beginBackgroundTaskWithName:@"iBaalBgRenew" expirationHandler:^{
+                    endBgTaskNow();
+                }];
+                if (g_bgTaskId != UIBackgroundTaskInvalid) g_cntBgTasks++;
             }
         });
         dispatch_resume(g_bgGuardTimer);
     }
 }
 
-static void onAppDidEnterBackgroundHandler(void) {
-    refreshBgTelemetry();
+static void handleDidEnterBackground(void) {
+    refreshTelemetry();
     g_bgSessionStart = CACurrentMediaTime();
 
-    BOOL otherAudio = isOtherAppAudioActive();
+    if (g_bgMode == iBaalBgModeNotifBoost || g_bgMode == iBaalBgModeOffSleep) {
+        cleanAllBackgroundWork();
+        return;
+    }
 
-    if (g_bgMode == iBaalBgModeForegroundReconnect || g_bgMode == iBaalBgModeOffSleep) {
-        enforceOffSleepState();
-    } else if (g_bgMode == iBaalBgModePocketShort) {
-        BOOL okBat = (g_batteryLevel < 0.0f || g_batteryLevel >= 0.25f);
-        if (!otherAudio && okBat && g_thermal < NSProcessInfoThermalStateFair) {
-            beginManagedBackgroundTask(180.0);
+    BOOL otherAudio = isOtherAudioPlayingNow();
+    BOOL safeBat = (g_batteryLevel < 0.0f || g_batteryLevel >= 0.25f);
+
+    if (g_bgMode == iBaalBgModePocket3Min) {
+        if (!otherAudio && safeBat && g_thermal < NSProcessInfoThermalStateFair) {
+            startBoundedBgTask(180.0);
         } else {
-            enforceOffSleepState();
+            cleanAllBackgroundWork();
         }
-    } else if (g_bgMode == iBaalBgModeExtendedKeepAlive) {
-        BOOL okBat = (g_batteryLevel < 0.0f || g_batteryLevel >= 0.25f);
-        if (!otherAudio && okBat && g_thermal < NSProcessInfoThermalStateSerious) {
-            startSilentKeepAliveIfNeeded();
-            beginManagedBackgroundTask(2400.0);
+    } else if (g_bgMode == iBaalBgModeExtended) {
+        if (!otherAudio && safeBat && g_thermal < NSProcessInfoThermalStateSerious) {
+            startSilentPlayerIfNeeded();
+            startBoundedBgTask(2400.0);
         } else {
             g_cntAutoStops++;
-            enforceOffSleepState();
+            cleanAllBackgroundWork();
         }
     }
 }
 
-static void onAppDidBecomeActiveHandler(void) {
-    enforceOffSleepState();
-    refreshBgTelemetry();
-    if (g_bgMode != iBaalBgModeOffSleep) {
+static void runWakeBoost(BOOL forceNow) {
+    if (g_bgMode == iBaalBgModeOffSleep && !forceNow) return;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (forceNow || (now - g_lastSweepTime) >= 4.0) {
         @autoreleasepool {
             [[NSURLCache sharedURLCache] removeAllCachedResponses];
         }
-        if ([NSThread isMainThread]) {
-            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-        }
-        g_cntReconnects++;
+        g_lastSweepTime = now;
     }
+    if ([NSThread isMainThread]) {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+    g_cntWakeBoosts++;
 }
 
-static UIImage *createiBaalCertBadgeIcon(CGSize size) {
+static void handleDidBecomeActive(void) {
+    cleanAllBackgroundWork();
+    refreshTelemetry();
+    runWakeBoost(NO);
+}
+
+static UIImage *buildBadgeIcon(CGSize size) {
     UIGraphicsBeginImageContextWithOptions(size, NO, [UIScreen mainScreen].scale);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return nil;
 
     CGRect rect = CGRectMake(0, 0, size.width, size.height);
-    CGFloat radius = MIN(size.width, size.height) * 0.26;
-    UIBezierPath *bgPath = [UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:radius];
-    [bgPath addClip];
+    UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:MIN(size.width, size.height) * 0.26];
+    [path addClip];
 
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGFloat comps[] = {
-        0.78f, 0.11f, 0.16f, 1.0f,
-        0.24f, 0.05f, 0.09f, 1.0f
-    };
+    CGFloat comps[] = {0.78f, 0.11f, 0.16f, 1.0f, 0.24f, 0.05f, 0.09f, 1.0f};
     CGFloat locs[] = {0.0f, 1.0f};
     CGGradientRef grad = CGGradientCreateWithColorComponents(cs, comps, locs, 2);
     if (grad) {
@@ -257,62 +257,59 @@ static UIImage *createiBaalCertBadgeIcon(CGSize size) {
 
     CGContextSetStrokeColorWithColor(ctx, [[UIColor whiteColor] colorWithAlphaComponent:0.45].CGColor);
     CGContextSetLineWidth(ctx, 1.2);
-    [bgPath stroke];
+    [path stroke];
 
-    NSString *mark = @"iB";
+    NSString *txt = @"iB";
     NSDictionary *attrs = @{
         NSFontAttributeName: [UIFont systemFontOfSize:size.height * 0.46 weight:UIFontWeightBlack],
         NSForegroundColorAttributeName: [UIColor whiteColor]
     };
-    CGSize tSize = [mark sizeWithAttributes:attrs];
-    CGRect tRect = CGRectMake((size.width - tSize.width) * 0.5,
-                              (size.height - tSize.height) * 0.5 - 0.5,
-                              tSize.width,
-                              tSize.height);
-    [mark drawInRect:tRect withAttributes:attrs];
+    CGSize tSize = [txt sizeWithAttributes:attrs];
+    [txt drawInRect:CGRectMake((size.width - tSize.width) * 0.5, (size.height - tSize.height) * 0.5 - 0.5, tSize.width, tSize.height)
+     withAttributes:attrs];
 
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
     return img;
 }
 
-@interface iBaalBgController : NSObject
+@interface iBaalBgMaster : NSObject
 + (instancetype)shared;
-- (void)onThreeFingerHold:(UILongPressGestureRecognizer *)gr;
+- (void)onTwoFingerPress:(UILongPressGestureRecognizer *)gr;
 @end
 
-@interface iBaalBgCardOverlay : UIView
-@property (nonatomic, strong) UIView *box;
-@property (nonatomic, copy) void (^onPickMode)(iBaalBgMode mode);
-@property (nonatomic, copy) void (^onManualWakeSweep)(void);
+@interface iBaalBgOverlay : UIView
+@property (nonatomic, strong) UIView *card;
+@property (nonatomic, copy) void (^onSelectMode)(iBaalBgMode mode);
+@property (nonatomic, copy) void (^onBoostNow)(void);
 @end
 
-@implementation iBaalBgCardOverlay
+@implementation iBaalBgOverlay
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
         self.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.25];
-        UITapGestureRecognizer *bg = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tapOutside:)];
-        [self addGestureRecognizer:bg];
-        [self buildUI];
+        UITapGestureRecognizer *dismissTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dismissOutside:)];
+        [self addGestureRecognizer:dismissTap];
+        [self setupLayout];
     }
     return self;
 }
 
-- (void)tapOutside:(UITapGestureRecognizer *)tap {
-    if (!CGRectContainsPoint(self.box.frame, [tap locationInView:self])) {
+- (void)dismissOutside:(UITapGestureRecognizer *)tap {
+    if (!CGRectContainsPoint(self.card.frame, [tap locationInView:self])) {
         __weak typeof(self) w = self;
         [UIView animateWithDuration:0.14 animations:^{
             w.alpha = 0.0;
-            w.box.alpha = 0.0;
+            w.card.alpha = 0.0;
         } completion:^(BOOL d) {
             [w removeFromSuperview];
         }];
     }
 }
 
-- (UIButton *)modeBtn:(NSString *)title sub:(NSString *)sub active:(BOOL)active danger:(BOOL)danger tag:(NSInteger)tag {
+- (UIButton *)optionButton:(NSString *)title sub:(NSString *)sub active:(BOOL)active danger:(BOOL)danger tag:(NSInteger)tag {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
     b.tag = tag;
     b.translatesAutoresizingMaskIntoConstraints = NO;
@@ -331,172 +328,159 @@ static UIImage *createiBaalCertBadgeIcon(CGSize size) {
         b.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.20].CGColor;
     }
 
-    NSString *full = sub.length > 0 ? [NSString stringWithFormat:@"%@\n%@", title, sub] : title;
+    NSString *full = [NSString stringWithFormat:@"%@\n%@", title, sub];
     NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] initWithString:full];
     [attr addAttributes:@{
         NSFontAttributeName: [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold],
         NSForegroundColorAttributeName: danger ? [UIColor colorWithRed:1.0 green:0.45 blue:0.48 alpha:1.0] : [UIColor whiteColor]
     } range:NSMakeRange(0, title.length)];
-    if (sub.length > 0) {
-        [attr addAttributes:@{
-            NSFontAttributeName: [UIFont systemFontOfSize:10 weight:UIFontWeightMedium],
-            NSForegroundColorAttributeName: [UIColor colorWithWhite:0.85 alpha:0.88]
-        } range:NSMakeRange(title.length + 1, sub.length)];
-    }
+    [attr addAttributes:@{
+        NSFontAttributeName: [UIFont systemFontOfSize:10 weight:UIFontWeightMedium],
+        NSForegroundColorAttributeName: [UIColor colorWithWhite:0.85 alpha:0.88]
+    } range:NSMakeRange(title.length + 1, sub.length)];
+
     [b setAttributedTitle:attr forState:UIControlStateNormal];
     b.titleLabel.numberOfLines = 2;
     b.titleEdgeInsets = UIEdgeInsetsMake(6, 12, 6, 10);
-    [b addTarget:self action:@selector(onTap:) forControlEvents:UIControlEventTouchUpInside];
+    [b addTarget:self action:@selector(buttonTapped:) forControlEvents:UIControlEventTouchUpInside];
     return b;
 }
 
-- (void)onTap:(UIButton *)sender {
+- (void)buttonTapped:(UIButton *)sender {
     NSInteger t = sender.tag;
-    iBaalBgMode m = iBaalBgModeForegroundReconnect;
-    BOOL pick = NO;
-    BOOL sweep = NO;
-    if (t == 1) { m = iBaalBgModeForegroundReconnect; pick = YES; }
-    else if (t == 2) { m = iBaalBgModePocketShort; pick = YES; }
-    else if (t == 3) { m = iBaalBgModeExtendedKeepAlive; pick = YES; }
-    else if (t == 4) { sweep = YES; }
-    else if (t == 5) { m = iBaalBgModeOffSleep; pick = YES; }
+    iBaalBgMode m = iBaalBgModeNotifBoost;
+    BOOL picked = NO;
+    BOOL boost = NO;
+    if (t == 1) { m = iBaalBgModeNotifBoost; picked = YES; }
+    else if (t == 2) { m = iBaalBgModePocket3Min; picked = YES; }
+    else if (t == 3) { m = iBaalBgModeExtended; picked = YES; }
+    else if (t == 4) { boost = YES; }
+    else if (t == 5) { m = iBaalBgModeOffSleep; picked = YES; }
 
     __weak typeof(self) w = self;
     [UIView animateWithDuration:0.14 animations:^{
         w.alpha = 0.0;
-        w.box.alpha = 0.0;
+        w.card.alpha = 0.0;
     } completion:^(BOOL d) {
         [w removeFromSuperview];
-        if (pick && w.onPickMode) w.onPickMode(m);
-        else if (sweep && w.onManualWakeSweep) w.onManualWakeSweep();
+        if (picked && w.onSelectMode) w.onSelectMode(m);
+        else if (boost && w.onBoostNow) w.onBoostNow();
     }];
 }
 
-- (void)buildUI {
-    refreshBgTelemetry();
+- (void)setupLayout {
+    refreshTelemetry();
     CGFloat w = MIN(self.bounds.size.width - 36, 338.0);
-    UIView *box = [[UIView alloc] init];
-    box.translatesAutoresizingMaskIntoConstraints = NO;
-    box.layer.cornerRadius = 22;
-    box.layer.masksToBounds = YES;
-    box.layer.borderWidth = 1.1;
-    box.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.28].CGColor;
-    self.box = box;
+    UIView *card = [[UIView alloc] init];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.layer.cornerRadius = 22;
+    card.layer.masksToBounds = YES;
+    card.layer.borderWidth = 1.1;
+    card.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.28].CGColor;
+    self.card = card;
 
-    UIBlurEffect *eff = [UIBlurEffect effectWithStyle:UIBlurEffectStyleDark];
-    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:eff];
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleDark]];
     blur.translatesAutoresizingMaskIntoConstraints = NO;
-    blur.alpha = 0.84;
-    [box addSubview:blur];
+    blur.alpha = 0.85;
+    [card addSubview:blur];
 
-    UIView *tint = [[UIView alloc] init];
-    tint.translatesAutoresizingMaskIntoConstraints = NO;
-    tint.backgroundColor = [[UIColor colorWithRed:0.12 green:0.13 blue:0.16 alpha:1.0] colorWithAlphaComponent:0.52];
-    [box addSubview:tint];
-
-    UIImageView *iconView = [[UIImageView alloc] initWithImage:createiBaalCertBadgeIcon(CGSizeMake(28, 28))];
+    UIImageView *iconView = [[UIImageView alloc] initWithImage:buildBadgeIcon(CGSizeMake(28, 28))];
     iconView.translatesAutoresizingMaskIntoConstraints = NO;
     iconView.layer.cornerRadius = 7;
     iconView.clipsToBounds = YES;
-    [box addSubview:iconView];
+    [card addSubview:iconView];
 
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
-    title.text = @"iBaal Cert Store • BG Modes";
+    title.text = @"iBaal Cert Store • BG Final";
     title.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightBold];
     title.textColor = [UIColor whiteColor];
-    [box addSubview:title];
+    [card addSubview:title];
 
     NSString *batStr = (g_batteryLevel >= 0.0f) ? [NSString stringWithFormat:@"%.0f%%", g_batteryLevel * 100.0f] : @"--";
     UILabel *meta = [[UILabel alloc] init];
     meta.translatesAutoresizingMaskIntoConstraints = NO;
-    meta.text = [NSString stringWithFormat:@"Bat:%@ • RAM:%lluMB • Tasks:%llu • Stop:%llu",
-                 batStr, g_ramMB, g_cntBgTasks, g_cntAutoStops];
+    meta.text = [NSString stringWithFormat:@"Bat:%@ • RAM:%lluMB • Wake:%llu • Stop:%llu",
+                 batStr, g_ramMB, g_cntWakeBoosts, g_cntAutoStops];
     meta.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium];
     meta.textColor = [UIColor colorWithWhite:0.85 alpha:0.9];
-    [box addSubview:meta];
+    [card addSubview:meta];
 
     iBaalBgMode cur = g_bgMode;
     UIStackView *stack = [[UIStackView alloc] init];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 6;
-    stack.distribution = UIStackViewDistributionFill;
 
-    [stack addArrangedSubview:[self modeBtn:@"1. Notif & Wake Boost (Default)"
-                                       sub:@"Adem di BG, notif tetap jalan, ngebut pas dibuka"
-                                    active:(cur == iBaalBgModeForegroundReconnect)
-                                    danger:NO
-                                       tag:1]];
+    [stack addArrangedSubview:[self optionButton:@"1. Notif & Wake Boost (Default)"
+                                            sub:@"Adem di BG, APNs push lancar, boost pas dibuka"
+                                         active:(cur == iBaalBgModeNotifBoost)
+                                         danger:NO
+                                            tag:1]];
 
-    [stack addArrangedSubview:[self modeBtn:@"2. Pocket / Short Guard (Max 3m)"
-                                       sub:@"Task ringan 3m tanpa audio loop, auto-stop cepat"
-                                    active:(cur == iBaalBgModePocketShort)
-                                    danger:NO
-                                       tag:2]];
+    [stack addArrangedSubview:[self optionButton:@"2. Pocket Guard (Max 3m)"
+                                            sub:@"Task ringan 3m tanpa audio, auto-stop cepat"
+                                         active:(cur == iBaalBgModePocket3Min)
+                                         danger:NO
+                                            tag:2]];
 
-    [stack addArrangedSubview:[self modeBtn:@"3. Extended Keep-Alive (Manual)"
-                                       sub:@"Tahan lebih lama (auto-yield jika sosmed/panas)"
-                                    active:(cur == iBaalBgModeExtendedKeepAlive)
-                                    danger:NO
-                                       tag:3]];
+    [stack addArrangedSubview:[self optionButton:@"3. Extended Keep-Alive (Manual)"
+                                            sub:@"Auto-stop jika TikTok/audio/panas/bat <25%"
+                                         active:(cur == iBaalBgModeExtended)
+                                         danger:NO
+                                            tag:3]];
 
-    [stack addArrangedSubview:[self modeBtn:@"Refresh & Boost Now"
-                                       sub:[NSString stringWithFormat:@"Wake Boosts: %llu • Bersihkan cache aktif", g_cntReconnects]
-                                    active:NO
-                                    danger:NO
-                                       tag:4]];
+    [stack addArrangedSubview:[self optionButton:@"Refresh & Wake Boost Now"
+                                            sub:@"Bersihkan URLCache & naikkan prioritas UI"
+                                         active:NO
+                                         danger:NO
+                                            tag:4]];
 
-    [stack addArrangedSubview:[self modeBtn:@"4. OFF / Sleep Mode (Aman Tidur)"
-                                       sub:@"Matikan semua keep-alive & biarkan sleep normal"
-                                    active:(cur == iBaalBgModeOffSleep)
-                                    danger:YES
-                                       tag:5]];
+    [stack addArrangedSubview:[self optionButton:@"4. OFF / Sleep Mode (Tidur)"
+                                            sub:@"Matikan semua task & biarkan sleep normal"
+                                         active:(cur == iBaalBgModeOffSleep)
+                                         danger:YES
+                                            tag:5]];
 
-    [box addSubview:stack];
-    [self addSubview:box];
+    [card addSubview:stack];
+    [self addSubview:card];
 
     for (UIView *sub in stack.arrangedSubviews) {
         [sub.heightAnchor constraintGreaterThanOrEqualToConstant:38].active = YES;
     }
 
     [NSLayoutConstraint activateConstraints:@[
-        [box.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
-        [box.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
-        [box.widthAnchor constraintEqualToConstant:w],
+        [card.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [card.widthAnchor constraintEqualToConstant:w],
 
-        [blur.topAnchor constraintEqualToAnchor:box.topAnchor],
-        [blur.bottomAnchor constraintEqualToAnchor:box.bottomAnchor],
-        [blur.leadingAnchor constraintEqualToAnchor:box.leadingAnchor],
-        [blur.trailingAnchor constraintEqualToAnchor:box.trailingAnchor],
+        [blur.topAnchor constraintEqualToAnchor:card.topAnchor],
+        [blur.bottomAnchor constraintEqualToAnchor:card.bottomAnchor],
+        [blur.leadingAnchor constraintEqualToAnchor:card.leadingAnchor],
+        [blur.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
 
-        [tint.topAnchor constraintEqualToAnchor:box.topAnchor],
-        [tint.bottomAnchor constraintEqualToAnchor:box.bottomAnchor],
-        [tint.leadingAnchor constraintEqualToAnchor:box.leadingAnchor],
-        [tint.trailingAnchor constraintEqualToAnchor:box.trailingAnchor],
-
-        [iconView.topAnchor constraintEqualToAnchor:box.topAnchor constant:14],
-        [iconView.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:14],
+        [iconView.topAnchor constraintEqualToAnchor:card.topAnchor constant:14],
+        [iconView.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
         [iconView.widthAnchor constraintEqualToConstant:28],
         [iconView.heightAnchor constraintEqualToConstant:28],
 
-        [title.topAnchor constraintEqualToAnchor:box.topAnchor constant:13],
+        [title.topAnchor constraintEqualToAnchor:card.topAnchor constant:13],
         [title.leadingAnchor constraintEqualToAnchor:iconView.trailingAnchor constant:9],
-        [title.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-14],
+        [title.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
 
         [meta.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:1],
         [meta.leadingAnchor constraintEqualToAnchor:iconView.trailingAnchor constant:9],
-        [meta.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-14],
+        [meta.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
 
         [stack.topAnchor constraintEqualToAnchor:iconView.bottomAnchor constant:11],
-        [stack.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:12],
-        [stack.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-12],
-        [stack.bottomAnchor constraintEqualToAnchor:box.bottomAnchor constant:-12]
+        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:12],
+        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-12],
+        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-12]
     ]];
 
     self.alpha = 0.0;
-    box.alpha = 0.0;
-    box.transform = CGAffineTransformMakeScale(0.94, 0.94);
+    card.alpha = 0.0;
+    card.transform = CGAffineTransformMakeScale(0.94, 0.94);
 }
 
 - (void)didMoveToSuperview {
@@ -504,18 +488,18 @@ static UIImage *createiBaalCertBadgeIcon(CGSize size) {
     if (self.superview) {
         [UIView animateWithDuration:0.18 delay:0 usingSpringWithDamping:0.86 initialSpringVelocity:0.4 options:UIViewAnimationOptionCurveEaseOut animations:^{
             self.alpha = 1.0;
-            self.box.alpha = 1.0;
-            self.box.transform = CGAffineTransformIdentity;
+            self.card.alpha = 1.0;
+            self.card.transform = CGAffineTransformIdentity;
         } completion:nil];
     }
 }
 @end
 
-@implementation iBaalBgController
+@implementation iBaalBgMaster
 + (instancetype)shared {
-    static iBaalBgController *inst = nil;
+    static iBaalBgMaster *inst = nil;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ inst = [[iBaalBgController alloc] init]; });
+    dispatch_once(&once, ^{ inst = [[iBaalBgMaster alloc] init]; });
     return inst;
 }
 
@@ -530,11 +514,11 @@ static UIImage *createiBaalCertBadgeIcon(CGSize size) {
     return nil;
 }
 
-- (void)toast:(NSString *)msg {
+- (void)showToast:(NSString *)msg {
     UIWindow *w = [self keyWin];
     if (!w) return;
     UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(24, 58, w.bounds.size.width - 48, 36)];
-    lbl.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.74];
+    lbl.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.76];
     lbl.textColor = [UIColor whiteColor];
     lbl.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
     lbl.textAlignment = NSTextAlignmentCenter;
@@ -552,63 +536,64 @@ static UIImage *createiBaalCertBadgeIcon(CGSize size) {
     }];
 }
 
-- (void)onThreeFingerHold:(UILongPressGestureRecognizer *)gr {
+- (void)onTwoFingerPress:(UILongPressGestureRecognizer *)gr {
     if (gr.state != UIGestureRecognizerStateBegan) return;
     UIWindow *w = [self keyWin];
     if (!w || [w viewWithTag:991122]) return;
 
-    iBaalBgCardOverlay *card = [[iBaalBgCardOverlay alloc] initWithFrame:w.bounds];
-    card.tag = 991122;
-    card.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    iBaalBgOverlay *overlay = [[iBaalBgOverlay alloc] initWithFrame:w.bounds];
+    overlay.tag = 991122;
+    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
     __weak typeof(self) weakSelf = self;
-    card.onPickMode = ^(iBaalBgMode m) {
+    overlay.onSelectMode = ^(iBaalBgMode m) {
         g_bgMode = m;
-        if (m == iBaalBgModeOffSleep || m == iBaalBgModeForegroundReconnect) {
-            enforceOffSleepState();
+        if (m == iBaalBgModeOffSleep || m == iBaalBgModeNotifBoost) {
+            cleanAllBackgroundWork();
         }
         NSString *label = @"Notif & Wake Boost";
-        if (m == iBaalBgModePocketShort) label = @"Pocket / Short Guard";
-        else if (m == iBaalBgModeExtendedKeepAlive) label = @"Extended Keep-Alive";
+        if (m == iBaalBgModePocket3Min) label = @"Pocket Guard (3m)";
+        else if (m == iBaalBgModeExtended) label = @"Extended Keep-Alive";
         else if (m == iBaalBgModeOffSleep) label = @"OFF / Sleep Mode";
-        [weakSelf toast:[NSString stringWithFormat:@"BG: %@", label]];
+        [weakSelf showToast:[NSString stringWithFormat:@"BG: %@", label]];
     };
-    card.onManualWakeSweep = ^{
-        onAppDidBecomeActiveHandler();
-        [weakSelf toast:[NSString stringWithFormat:@"Boosted • RAM %llu MB", g_ramMB]];
+    overlay.onBoostNow = ^{
+        runWakeBoost(YES);
+        [weakSelf showToast:[NSString stringWithFormat:@"Boosted • RAM %llu MB", readFootprintMB()]];
     };
-    [w addSubview:card];
+    [w addSubview:overlay];
 }
 @end
 
-static void attachBgGesture(UIWindow *win) {
-    if (!win || [objc_getAssociatedObject(win, "iBaalBgBound") boolValue]) return;
-    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:[iBaalBgController shared] action:@selector(onThreeFingerHold:)];
-    lp.numberOfTouchesRequired = 3;
+static void attachGestureToWindow(UIWindow *win) {
+    if (!win || [objc_getAssociatedObject(win, "iBaalBgGestureAttached") boolValue]) return;
+    UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc] initWithTarget:[iBaalBgMaster shared]
+                                                                                     action:@selector(onTwoFingerPress:)];
+    lp.numberOfTouchesRequired = 2;
     lp.minimumPressDuration = 0.35;
     lp.cancelsTouchesInView = NO;
     [win addGestureRecognizer:lp];
-    objc_setAssociatedObject(win, "iBaalBgBound", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(win, "iBaalBgGestureAttached", @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 __attribute__((constructor))
-static void initBaalBackgroundModesDylib(void) {
+static void initBaalBackgroundProcessFinal(void) {
     g_bgTaskId = UIBackgroundTaskInvalid;
-    refreshBgTelemetry();
+    refreshTelemetry();
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
                       object:nil
                        queue:[NSOperationQueue mainQueue]
                   usingBlock:^(NSNotification * _Nonnull note) {
-        onAppDidEnterBackgroundHandler();
+        handleDidEnterBackground();
     }];
 
     [nc addObserverForName:UIApplicationDidBecomeActiveNotification
                       object:nil
                        queue:[NSOperationQueue mainQueue]
                   usingBlock:^(NSNotification * _Nonnull note) {
-        onAppDidBecomeActiveHandler();
+        handleDidBecomeActive();
     }];
 
     [nc addObserverForName:UIWindowDidBecomeKeyNotification
@@ -617,7 +602,7 @@ static void initBaalBackgroundModesDylib(void) {
                   usingBlock:^(NSNotification * _Nonnull note) {
         UIWindow *w = (UIWindow *)note.object;
         if ([w isKindOfClass:[UIWindow class]]) {
-            attachBgGesture(w);
+            attachGestureToWindow(w);
         }
     }];
 }
