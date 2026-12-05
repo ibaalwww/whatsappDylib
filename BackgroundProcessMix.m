@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <CallKit/CallKit.h>
 #import <objc/runtime.h>
 #import <mach/mach.h>
 #import <pthread.h>
@@ -8,9 +9,9 @@
 #import <stdint.h>
 
 typedef NS_ENUM(NSInteger, iBaalBgMode) {
-    iBaalBgModeNotifBoost = 0,     // Default: 0 background overhead, let iOS APNs push run natively, fast wake on open
+    iBaalBgModeNotifBoost = 0,     // Default: 0 background overhead, APNs push native, fast wake on open
     iBaalBgModePocket3Min = 1,     // Optional: max 3 min lightweight task, zero audio loop
-    iBaalBgModeExtended = 2,       // Optional: silent audio + task, auto-stops on TikTok/audio/heat/low battery
+    iBaalBgModeExtended = 2,       // Optional: silent audio + task, auto-stops on TikTok/audio/heat/low battery/calls
     iBaalBgModeOffSleep = 3        // Full off for overnight sleep
 };
 
@@ -18,6 +19,9 @@ static volatile iBaalBgMode g_bgMode = iBaalBgModeNotifBoost;
 static volatile uint64_t g_cntBgTasks = 0;
 static volatile uint64_t g_cntWakeBoosts = 0;
 static volatile uint64_t g_cntAutoStops = 0;
+static volatile uint64_t g_cntCallYields = 0;
+static volatile uint64_t g_cntTrimRuns = 0;
+static volatile uint64_t g_freedBytesTotal = 0;
 static volatile uint64_t g_ramMB = 0;
 static volatile NSInteger g_thermal = 0;
 static volatile float g_batteryLevel = -1.0f;
@@ -25,8 +29,211 @@ static volatile float g_batteryLevel = -1.0f;
 static UIBackgroundTaskIdentifier g_bgTaskId = 0;
 static CFTimeInterval g_bgSessionStart = 0.0;
 static CFTimeInterval g_lastSweepTime = 0.0;
+static CFTimeInterval g_lastAutoTrimTime = 0.0;
 static dispatch_source_t g_bgGuardTimer = nil;
 static AVAudioPlayer *g_silentPlayer = nil;
+static CXCallObserver *g_callObserver = nil;
+
+static void endBgTaskNow(void);
+static void cancelGuardTimer(void);
+static void stopSilentPlayer(void);
+
+static void cleanAllBackgroundWork(void) {
+    cancelGuardTimer();
+    stopSilentPlayer();
+    endBgTaskNow();
+    g_bgSessionStart = 0.0;
+}
+
+static BOOL isAnyCallActiveNow(void) {
+    if (g_callObserver) {
+        for (CXCall *call in g_callObserver.calls) {
+            if (!call.hasEnded) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static void handleCallActiveYield(void) {
+    g_cntCallYields++;
+    cleanAllBackgroundWork();
+    AVAudioSession *sess = [AVAudioSession sharedInstance];
+    NSError *err = nil;
+    [sess setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:&err];
+}
+
+@interface iBaalCallMonitor : NSObject <CXCallObserverDelegate>
+@end
+
+@implementation iBaalCallMonitor
+- (void)callObserver:(CXCallObserver *)callObserver callChanged:(CXCall *)call {
+    if (!call.hasEnded) {
+        if ([NSThread isMainThread]) {
+            handleCallActiveYield();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                handleCallActiveYield();
+            });
+        }
+    }
+}
+@end
+
+static iBaalCallMonitor *g_callMonitorDelegate = nil;
+
+// Safe trim for Documents/AppGroup/Logs and Documents/AppGroup/Library/Caches
+static NSArray<NSString *> *iBaalTrimSubpaths(void) {
+    return @[
+        @"Documents/AppGroup/Logs",
+        @"Documents/AppGroup/Library/Caches"
+    ];
+}
+
+static NSArray<NSString *> *iBaalTrimCandidateRoots(void) {
+    NSMutableSet<NSString *> *roots = [NSMutableSet set];
+    NSString *home = NSHomeDirectory();
+    if (home.length > 0) {
+        [roots addObject:home];
+        NSString *parent = [home stringByDeletingLastPathComponent];
+        if (parent.length > 0) {
+            [roots addObject:parent];
+            NSString *appGroupRoot = [[parent stringByAppendingPathComponent:@"AppGroup"] stringByStandardizingPath];
+            if (appGroupRoot.length > 0) {
+                [roots addObject:appGroupRoot];
+            }
+        }
+    }
+    NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (docs.count > 0) {
+        NSString *containerRoot = [docs.firstObject stringByDeletingLastPathComponent];
+        if (containerRoot.length > 0) [roots addObject:containerRoot];
+    }
+    return roots.allObjects;
+}
+
+static BOOL iBaalIsSafeToTrimFile(NSString *path, NSDictionary<NSFileAttributeKey, id> *attrs, NSDate *cutoffDate) {
+    NSString *fileType = attrs[NSFileType];
+    if ([fileType isEqualToString:NSFileTypeSymbolicLink]) {
+        return NO;
+    }
+    NSString *lowerName = [[path lastPathComponent] lowercaseString];
+    if ([lowerName isEqualToString:@".nomedia"] || [lowerName isEqualToString:@"keep"]) {
+        return NO;
+    }
+    if ([lowerName hasSuffix:@".sqlite"] || [lowerName hasSuffix:@".db"] ||
+        [lowerName hasSuffix:@".wal"] || [lowerName hasSuffix:@".shm"] ||
+        [lowerName hasSuffix:@".realm"]) {
+        return NO;
+    }
+    NSDate *modDate = attrs[NSFileModificationDate] ?: attrs[NSFileCreationDate];
+    if (modDate && cutoffDate && [modDate compare:cutoffDate] == NSOrderedDescending) {
+        return NO;
+    }
+    return YES;
+}
+
+static uint64_t iBaalCleanDirContents(NSString *dirPath, NSInteger maxAgeMinutes) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:dirPath isDirectory:&isDir] || !isDir) {
+        return 0;
+    }
+
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dirPath error:nil];
+    if (!items || items.count == 0) return 0;
+
+    NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-(NSTimeInterval)(maxAgeMinutes * 60)];
+    uint64_t freed = 0;
+
+    for (NSString *item in items) {
+        NSString *fullPath = [dirPath stringByAppendingPathComponent:item];
+        NSDictionary<NSFileAttributeKey, id> *attrs = [fm attributesOfItemAtPath:fullPath error:nil];
+        if (!attrs) continue;
+        if (!iBaalIsSafeToTrimFile(fullPath, attrs, cutoff)) continue;
+
+        NSString *ftype = attrs[NSFileType];
+        if ([ftype isEqualToString:NSFileTypeRegular]) {
+            uint64_t sz = [attrs[NSFileSize] unsignedLongLongValue];
+            if ([fm removeItemAtPath:fullPath error:nil]) {
+                freed += sz;
+            }
+        } else if ([ftype isEqualToString:NSFileTypeDirectory]) {
+            NSDirectoryEnumerator *de = [fm enumeratorAtPath:fullPath];
+            uint64_t subFreed = 0;
+            for (NSString *rel in de) {
+                NSString *subFull = [fullPath stringByAppendingPathComponent:rel];
+                NSDictionary *subAttrs = de.fileAttributes;
+                if ([subAttrs[NSFileType] isEqualToString:NSFileTypeRegular] &&
+                    iBaalIsSafeToTrimFile(subFull, subAttrs, cutoff)) {
+                    subFreed += [subAttrs[NSFileSize] unsignedLongLongValue];
+                }
+            }
+            if ([fm removeItemAtPath:fullPath error:nil]) {
+                freed += subFreed;
+            }
+        }
+    }
+    return freed;
+}
+
+static uint64_t iBaalMeasureTrimDirsBytes(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *roots = iBaalTrimCandidateRoots();
+    NSArray<NSString *> *subpaths = iBaalTrimSubpaths();
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    uint64_t total = 0;
+
+    for (NSString *root in roots) {
+        for (NSString *sub in subpaths) {
+            NSString *target = [[root stringByAppendingPathComponent:sub] stringByStandardizingPath];
+            if ([seen containsObject:target]) continue;
+            [seen addObject:target];
+
+            BOOL isDir = NO;
+            if (![fm fileExistsAtPath:target isDirectory:&isDir] || !isDir) continue;
+            NSDirectoryEnumerator *de = [fm enumeratorAtPath:target];
+            for (NSString *rel in de) {
+                NSDictionary *attrs = de.fileAttributes;
+                if ([attrs[NSFileType] isEqualToString:NSFileTypeRegular]) {
+                    total += [attrs[NSFileSize] unsignedLongLongValue];
+                }
+            }
+        }
+    }
+    return total;
+}
+
+static uint64_t iBaalTrimLogsAndCaches(BOOL forceNow) {
+    CFTimeInterval now = CACurrentMediaTime();
+    if (!forceNow && (now - g_lastAutoTrimTime) < 60.0) {
+        return 0;
+    }
+    g_lastAutoTrimTime = now;
+
+    NSArray<NSString *> *roots = iBaalTrimCandidateRoots();
+    NSArray<NSString *> *subpaths = iBaalTrimSubpaths();
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    uint64_t freed = 0;
+
+    for (NSString *root in roots) {
+        for (NSString *sub in subpaths) {
+            NSString *target = [[root stringByAppendingPathComponent:sub] stringByStandardizingPath];
+            if ([seen containsObject:target]) continue;
+            [seen addObject:target];
+            freed += iBaalCleanDirContents(target, 15);
+        }
+    }
+
+    @autoreleasepool {
+        [[NSURLCache sharedURLCache] removeAllCachedResponses];
+    }
+
+    g_cntTrimRuns++;
+    g_freedBytesTotal += freed;
+    return freed;
+}
 
 static uint64_t readFootprintMB(void) {
     task_vm_info_data_t info;
@@ -48,6 +255,7 @@ static void refreshTelemetry(void) {
 }
 
 static BOOL isOtherAudioPlayingNow(void) {
+    if (isAnyCallActiveNow()) return YES;
     return [[AVAudioSession sharedInstance] isOtherAudioPlaying];
 }
 
@@ -99,6 +307,11 @@ static void stopSilentPlayer(void) {
 }
 
 static void startSilentPlayerIfNeeded(void) {
+    if (isAnyCallActiveNow() || isOtherAudioPlayingNow()) {
+        g_cntAutoStops++;
+        cleanAllBackgroundWork();
+        return;
+    }
     if (g_silentPlayer) {
         if (!g_silentPlayer.isPlaying) [g_silentPlayer play];
         return;
@@ -135,14 +348,12 @@ static void cancelGuardTimer(void) {
     }
 }
 
-static void cleanAllBackgroundWork(void) {
-    cancelGuardTimer();
-    stopSilentPlayer();
-    endBgTaskNow();
-    g_bgSessionStart = 0.0;
-}
-
 static void startBoundedBgTask(CFTimeInterval maxSeconds) {
+    if (isAnyCallActiveNow()) {
+        g_cntAutoStops++;
+        cleanAllBackgroundWork();
+        return;
+    }
     UIApplication *app = [UIApplication sharedApplication];
     if (!app) return;
     endBgTaskNow();
@@ -163,6 +374,7 @@ static void startBoundedBgTask(CFTimeInterval maxSeconds) {
                                   (uint64_t)(3.0 * NSEC_PER_SEC));
         dispatch_source_set_event_handler(g_bgGuardTimer, ^{
             refreshTelemetry();
+            BOOL callActive = isAnyCallActiveNow();
             BOOL otherPlaying = isOtherAudioPlayingNow();
             BOOL lowBat = (g_batteryLevel >= 0.0f && g_batteryLevel < 0.25f);
             NSProcessInfoThermalState limitThermal = (g_bgMode == iBaalBgModePocket3Min)
@@ -171,9 +383,10 @@ static void startBoundedBgTask(CFTimeInterval maxSeconds) {
             BOOL tooWarm = (g_thermal >= limitThermal);
             CFTimeInterval elapsed = (g_bgSessionStart > 0.0) ? (CACurrentMediaTime() - g_bgSessionStart) : 0.0;
 
-            if (otherPlaying || lowBat || tooWarm || elapsed >= maxSeconds) {
+            if (callActive || otherPlaying || lowBat || tooWarm || elapsed >= maxSeconds) {
                 g_cntAutoStops++;
-                cleanAllBackgroundWork();
+                if (callActive) handleCallActiveYield();
+                else cleanAllBackgroundWork();
             } else if (g_bgTaskId == UIBackgroundTaskInvalid) {
                 UIApplication *a = [UIApplication sharedApplication];
                 g_bgTaskId = [a beginBackgroundTaskWithName:@"iBaalBgRenew" expirationHandler:^{
@@ -190,8 +403,15 @@ static void handleDidEnterBackground(void) {
     refreshTelemetry();
     g_bgSessionStart = CACurrentMediaTime();
 
+    if (isAnyCallActiveNow()) {
+        handleCallActiveYield();
+        iBaalTrimLogsAndCaches(NO);
+        return;
+    }
+
     if (g_bgMode == iBaalBgModeNotifBoost || g_bgMode == iBaalBgModeOffSleep) {
         cleanAllBackgroundWork();
+        iBaalTrimLogsAndCaches(NO);
         return;
     }
 
@@ -213,6 +433,8 @@ static void handleDidEnterBackground(void) {
             cleanAllBackgroundWork();
         }
     }
+
+    iBaalTrimLogsAndCaches(NO);
 }
 
 static void runWakeBoost(BOOL forceNow) {
@@ -282,6 +504,7 @@ static UIImage *buildBadgeIcon(CGSize size) {
 @property (nonatomic, strong) UIView *card;
 @property (nonatomic, copy) void (^onSelectMode)(iBaalBgMode mode);
 @property (nonatomic, copy) void (^onBoostNow)(void);
+@property (nonatomic, copy) void (^onTrimNow)(void);
 @end
 
 @implementation iBaalBgOverlay
@@ -351,11 +574,13 @@ static UIImage *buildBadgeIcon(CGSize size) {
     iBaalBgMode m = iBaalBgModeNotifBoost;
     BOOL picked = NO;
     BOOL boost = NO;
+    BOOL trim = NO;
     if (t == 1) { m = iBaalBgModeNotifBoost; picked = YES; }
     else if (t == 2) { m = iBaalBgModePocket3Min; picked = YES; }
     else if (t == 3) { m = iBaalBgModeExtended; picked = YES; }
     else if (t == 4) { boost = YES; }
     else if (t == 5) { m = iBaalBgModeOffSleep; picked = YES; }
+    else if (t == 6) { trim = YES; }
 
     __weak typeof(self) w = self;
     [UIView animateWithDuration:0.14 animations:^{
@@ -365,11 +590,15 @@ static UIImage *buildBadgeIcon(CGSize size) {
         [w removeFromSuperview];
         if (picked && w.onSelectMode) w.onSelectMode(m);
         else if (boost && w.onBoostNow) w.onBoostNow();
+        else if (trim && w.onTrimNow) w.onTrimNow();
     }];
 }
 
 - (void)setupLayout {
     refreshTelemetry();
+    uint64_t leftMB = iBaalMeasureTrimDirsBytes() / (1024ULL * 1024ULL);
+    uint64_t freedMB = g_freedBytesTotal / (1024ULL * 1024ULL);
+
     CGFloat w = MIN(self.bounds.size.width - 36, 338.0);
     UIView *card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
@@ -392,7 +621,7 @@ static UIImage *buildBadgeIcon(CGSize size) {
 
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
-    title.text = @"iBaal Cert Store • BG Final";
+    title.text = @"iBaal Cert Store • BG + Trim";
     title.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightBold];
     title.textColor = [UIColor whiteColor];
     [card addSubview:title];
@@ -400,8 +629,8 @@ static UIImage *buildBadgeIcon(CGSize size) {
     NSString *batStr = (g_batteryLevel >= 0.0f) ? [NSString stringWithFormat:@"%.0f%%", g_batteryLevel * 100.0f] : @"--";
     UILabel *meta = [[UILabel alloc] init];
     meta.translatesAutoresizingMaskIntoConstraints = NO;
-    meta.text = [NSString stringWithFormat:@"Bat:%@ • RAM:%lluMB • Wake:%llu • Stop:%llu",
-                 batStr, g_ramMB, g_cntWakeBoosts, g_cntAutoStops];
+    meta.text = [NSString stringWithFormat:@"Bat:%@ • RAM:%lluMB • Call:%llu • Trim:%lluMB",
+                 batStr, g_ramMB, g_cntCallYields, freedMB];
     meta.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium];
     meta.textColor = [UIColor colorWithWhite:0.85 alpha:0.9];
     [card addSubview:meta];
@@ -413,28 +642,34 @@ static UIImage *buildBadgeIcon(CGSize size) {
     stack.spacing = 6;
 
     [stack addArrangedSubview:[self optionButton:@"1. Notif & Wake Boost (Default)"
-                                            sub:@"Adem di BG, APNs push lancar, boost pas dibuka"
+                                            sub:@"Adem di BG, aman saat telepon, auto-trim Logs/Cache"
                                          active:(cur == iBaalBgModeNotifBoost)
                                          danger:NO
                                             tag:1]];
 
     [stack addArrangedSubview:[self optionButton:@"2. Pocket Guard (Max 3m)"
-                                            sub:@"Task ringan 3m tanpa audio, auto-stop cepat"
+                                            sub:@"Task ringan 3m tanpa audio, auto-stop saat telpon"
                                          active:(cur == iBaalBgModePocket3Min)
                                          danger:NO
                                             tag:2]];
 
     [stack addArrangedSubview:[self optionButton:@"3. Extended Keep-Alive (Manual)"
-                                            sub:@"Auto-stop jika TikTok/audio/panas/bat <25%"
+                                            sub:@"Auto-yield langsung jika ada telepon / audio / panas"
                                          active:(cur == iBaalBgModeExtended)
                                          danger:NO
                                             tag:3]];
 
     [stack addArrangedSubview:[self optionButton:@"Refresh & Wake Boost Now"
-                                            sub:@"Bersihkan URLCache & naikkan prioritas UI"
+                                            sub:[NSString stringWithFormat:@"Wake Boosts: %llu • Bersihkan URLCache", g_cntWakeBoosts]
                                          active:NO
                                          danger:NO
                                             tag:4]];
+
+    [stack addArrangedSubview:[self optionButton:@"Trim Logs & AppGroup Caches Now"
+                                            sub:[NSString stringWithFormat:@"Sisa target: %lluMB • Freed total: %lluMB", leftMB, freedMB]
+                                         active:NO
+                                         danger:NO
+                                            tag:6]];
 
     [stack addArrangedSubview:[self optionButton:@"4. OFF / Sleep Mode (Tidur)"
                                             sub:@"Matikan semua task & biarkan sleep normal"
@@ -446,7 +681,7 @@ static UIImage *buildBadgeIcon(CGSize size) {
     [self addSubview:card];
 
     for (UIView *sub in stack.arrangedSubviews) {
-        [sub.heightAnchor constraintGreaterThanOrEqualToConstant:38].active = YES;
+        [sub.heightAnchor constraintGreaterThanOrEqualToConstant:36].active = YES;
     }
 
     [NSLayoutConstraint activateConstraints:@[
@@ -561,6 +796,11 @@ static UIImage *buildBadgeIcon(CGSize size) {
         runWakeBoost(YES);
         [weakSelf showToast:[NSString stringWithFormat:@"Boosted • RAM %llu MB", readFootprintMB()]];
     };
+    overlay.onTrimNow = ^{
+        uint64_t freedMB = iBaalTrimLogsAndCaches(YES) / (1024ULL * 1024ULL);
+        uint64_t leftMB = iBaalMeasureTrimDirsBytes() / (1024ULL * 1024ULL);
+        [weakSelf showToast:[NSString stringWithFormat:@"Trimmed -%lluMB • Left %lluMB", freedMB, leftMB]];
+    };
     [w addSubview:overlay];
 }
 @end
@@ -577,9 +817,13 @@ static void attachGestureToWindow(UIWindow *win) {
 }
 
 __attribute__((constructor))
-static void initBaalBackgroundProcessFinal(void) {
+static void initBaalBackgroundProcessWithTrim(void) {
     g_bgTaskId = UIBackgroundTaskInvalid;
     refreshTelemetry();
+
+    g_callObserver = [[CXCallObserver alloc] init];
+    g_callMonitorDelegate = [[iBaalCallMonitor alloc] init];
+    [g_callObserver setDelegate:g_callMonitorDelegate queue:dispatch_get_main_queue()];
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
