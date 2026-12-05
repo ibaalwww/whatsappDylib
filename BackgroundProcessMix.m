@@ -23,7 +23,7 @@ static volatile uint64_t g_ramMB = 0;
 static volatile NSInteger g_thermal = 0;
 static volatile float g_batteryLevel = -1.0f;
 
-static UIBackgroundTaskIdentifier g_bgTaskId = UIBackgroundTaskInvalid;
+static UIBackgroundTaskIdentifier g_bgTaskId = 0;
 static CFTimeInterval g_bgSessionStart = 0.0;
 static dispatch_source_t g_bgGuardTimer = nil;
 static AVAudioPlayer *g_silentKeepAlivePlayer = nil;
@@ -191,7 +191,7 @@ static void onAppDidEnterBackgroundHandler(void) {
         BOOL okBat = (g_batteryLevel < 0.0f || g_batteryLevel >= 0.20f);
         if (okBat && g_thermal < NSProcessInfoThermalStateSerious) {
             startSilentKeepAliveIfNeeded();
-            beginManagedBackgroundTask(600.0); // Pocket short guard: up to 10 min
+            beginManagedBackgroundTask(600.0);
         } else {
             enforceOffSleepState();
         }
@@ -199,7 +199,7 @@ static void onAppDidEnterBackgroundHandler(void) {
         BOOL okBat = (g_batteryLevel < 0.0f || g_batteryLevel >= 0.25f);
         if (okBat && g_thermal < NSProcessInfoThermalStateSerious) {
             startSilentKeepAliveIfNeeded();
-            beginManagedBackgroundTask(2400.0); // Manual extended guard: up to 40 min with auto-stop
+            beginManagedBackgroundTask(2400.0);
         } else {
             enforceOffSleepState();
         }
@@ -215,17 +215,13 @@ static void onAppDidBecomeActiveHandler(void) {
         @autoreleasepool {
             [[NSURLCache sharedURLCache] removeAllCachedResponses];
         }
-        pthread_t pt = pthread_main_thread_np();
-        if (pt) {
+        if ([NSThread isMainThread]) {
             pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
         }
         g_cntReconnects++;
     }
 }
 
-// =========================================================================
-// iBaal Cert Store Badge Icon & Translucent Card (3-Finger Hold)
-// =========================================================================
 static UIImage *createiBaalCertBadgeIcon(CGSize size) {
     UIGraphicsBeginImageContextWithOptions(size, NO, [UIScreen mainScreen].scale);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
@@ -415,7 +411,7 @@ static UIImage *createiBaalCertBadgeIcon(CGSize size) {
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 6;
-    stack.distribution = UILayoutConstraintAxisFill;
+    stack.distribution = UIStackViewDistributionFill;
 
     [stack addArrangedSubview:[self modeBtn:@"1. Pocket / Short Guard (Max 10m)"
                                        sub:@"Tahan sesi singkat saat masuk kantong, auto-stop"
@@ -587,6 +583,7 @@ static void attachBgGesture(UIWindow *win) {
 
 __attribute__((constructor))
 static void initBaalBackgroundModesDylib(void) {
+    g_bgTaskId = UIBackgroundTaskInvalid;
     refreshBgTelemetry();
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
