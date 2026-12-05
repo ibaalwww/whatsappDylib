@@ -216,18 +216,21 @@ static void iBaalAutoClearWhatsAppCacheAndLogs(void) {
 
 @end
 
-static void (*orig_setCategory_error)(id, SEL, id, NSError **);
+static BOOL (*orig_setCategory_error)(id, SEL, id, NSError **);
 static BOOL hook_setCategory_error(id self, SEL _cmd, id category, NSError **error) {
+    if (!orig_setCategory_error) return NO;
     return orig_setCategory_error(self, _cmd, category, error);
 }
 
-static void (*orig_setCategory_options_error)(id, SEL, id, NSUInteger, NSError **);
+static BOOL (*orig_setCategory_options_error)(id, SEL, id, NSUInteger, NSError **);
 static BOOL hook_setCategory_options_error(id self, SEL _cmd, id category, NSUInteger options, NSError **error) {
+    if (!orig_setCategory_options_error) return NO;
     return orig_setCategory_options_error(self, _cmd, category, options, error);
 }
 
-static void (*orig_setCategory_mode_options_error)(id, SEL, id, id, NSUInteger, NSError **);
+static BOOL (*orig_setCategory_mode_options_error)(id, SEL, id, id, NSUInteger, NSError **);
 static BOOL hook_setCategory_mode_options_error(id self, SEL _cmd, id category, id mode, NSUInteger options, NSError **error) {
+    if (!orig_setCategory_mode_options_error) return NO;
     return orig_setCategory_mode_options_error(self, _cmd, category, mode, options, error);
 }
 
@@ -235,17 +238,17 @@ static void initBackgroundProcessMix(void) {
     Class cls = [AVAudioSession class];
     Method m1 = class_getInstanceMethod(cls, @selector(setCategory:error:));
     if (m1) {
-        orig_setCategory_error = (void *)method_getImplementation(m1);
+        orig_setCategory_error = (BOOL (*)(id, SEL, id, NSError **))method_getImplementation(m1);
         method_setImplementation(m1, (IMP)hook_setCategory_error);
     }
     Method m2 = class_getInstanceMethod(cls, @selector(setCategory:withOptions:error:));
     if (m2) {
-        orig_setCategory_options_error = (void *)method_getImplementation(m2);
+        orig_setCategory_options_error = (BOOL (*)(id, SEL, id, NSUInteger, NSError **))method_getImplementation(m2);
         method_setImplementation(m2, (IMP)hook_setCategory_options_error);
     }
     Method m3 = class_getInstanceMethod(cls, @selector(setCategory:mode:options:error:));
     if (m3) {
-        orig_setCategory_mode_options_error = (void *)method_getImplementation(m3);
+        orig_setCategory_mode_options_error = (BOOL (*)(id, SEL, id, id, NSUInteger, NSError **))method_getImplementation(m3);
         method_setImplementation(m3, (IMP)hook_setCategory_mode_options_error);
     }
     (void)[CustomBackgroundManager sharedInstance];
