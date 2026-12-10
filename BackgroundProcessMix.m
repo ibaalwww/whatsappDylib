@@ -166,7 +166,12 @@ static void iBaalAutoClearWhatsAppCacheAndLogs(void) {
 
 - (void)handleEnterBackground {
     self.isInBackground = YES;
-    iBaalAutoClearWhatsAppCacheAndLogs();
+    // Run file cleanup off the main thread after a slight delay so background transition stays responsive
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        iBaalAutoClearWhatsAppCacheAndLogs();
+    });
+
     if (!self.dutyTimer) {
         NSTimer *t = [NSTimer scheduledTimerWithTimeInterval:25.0
                                                       target:self
@@ -216,6 +221,7 @@ static void iBaalAutoClearWhatsAppCacheAndLogs(void) {
 
 @end
 
+// Preserve original AVAudioSession category/options without mutating or crashing caller audio routes
 static BOOL (*orig_setCategory_error)(id, SEL, id, NSError **);
 static BOOL hook_setCategory_error(id self, SEL _cmd, id category, NSError **error) {
     if (!orig_setCategory_error) return NO;
